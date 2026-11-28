@@ -154,6 +154,7 @@
   <div id="details" class="meta">Зангилаа сонгоно уу.</div>
 
   <h2>Шинжилгээ / Analysis</h2>
+  <div id="analysisBtns">
   <div class="row">
     <button data-a="interlocks">Олон компанид ажилладаг хүмүүс</button>
     <button data-a="common-owners">Нийтлэг эзэмшигчид</button>
@@ -184,6 +185,7 @@
   <div class="row">
     <button id="btnMarket">Ханш, зах зээлийн үнэлгээ</button>
     <button id="btnOfficials" title="Хөрөнгө, орлогын мэдүүлэгтээ компанийг дурдсан нийтийн албан тушаалтан (Open Data Lab, issue #9)">Нийтийн албан тушаалтан</button>
+  </div>
   </div>
   <ul id="analysis"></ul>
 </aside>
@@ -797,6 +799,20 @@ async function decide(payload) {
   await showReview();
 }
 document.getElementById('btnReview').onclick = showReview;
+
+// An analysis button says at once that its list is loading (on Render's free plan a list can take a
+// while, longer while the start-up run is busy), and says so if the list could not be loaded,
+// instead of leaving the old list or nothing. Each view replaces the spinner when its answer arrives.
+let analysisSeq = 0;
+document.getElementById('analysisBtns').addEventListener('click', ev => {
+  if (!ev.target.closest('button')) return;
+  analysisSeq++;
+  document.getElementById('analysis').innerHTML = `<li class="meta" data-loading="${analysisSeq}">${LOADING()}</li>`;
+}, true);
+window.addEventListener('unhandledrejection', () => {
+  const el = document.querySelector(`#analysis [data-loading="${analysisSeq}"]`);
+  if (el) el.outerHTML = tr('<li class="meta">Ачаалж чадсангүй. Дахин оролдоно уу.</li>');
+});
 
 document.getElementById('details').addEventListener('click', ev => {
   if (ev.target.closest('a')) return;      // a source link opens the page, not the node
