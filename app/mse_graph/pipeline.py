@@ -283,6 +283,30 @@ def keep_awake(url: str, stop: threading.Event, interval: float = 240.0, get=Non
     return n
 
 
+def derived_age(g, key: str) -> float | None:
+    """Hours since a whole-graph step last stored its result on (:Meta {key}): `at` (groups,
+    centrality) or `computed_at` (relations). None if it never did."""
+    rows = g.run("MATCH (m:Meta {key: $k}) WITH coalesce(toString(m.computed_at), m.at) AS t WHERE t IS NOT NULL "
+                 "RETURN duration.inSeconds(datetime(t), datetime()).seconds / 3600.0 AS h", k=key)
+    return rows[0]["h"] if rows and rows[0]["h"] is not None else None
+
+
+def _skip_derived(g, key: str, force: bool) -> bool:
+    """True (and says so in the log) when the step `key` is fresh enough to skip this run."""
+    if force or os.getenv("PIPELINE_FORCE") == "1":
+        return False
+    limit = float(os.getenv("DERIVED_MIN_INTERVAL_HOURS", "20") or 0)
+    try:
+        age = derived_age(g, key)
+    except Exception as exc:   # can't tell: compute it
+        log.warning("PIPELINE %s: age unknown (%s), computing it", key, exc)
+        return False
+    if age is None or limit <= 0 or age >= limit:
+        return False
+    log.info("PIPELINE %s: skipped, computed %.1f h ago (DERIVED_MIN_INTERVAL_HOURS=%g)", key, age, limit)
+    return True
+
+
 def wait_for_neo4j(timeout: int = 600):
     from .graph import Graph
 
@@ -472,20 +496,25 @@ def _run(force: bool = False) -> None:
             log.info("PIPELINE quality: %s", json.dumps(checked, ensure_ascii=False))
         except Exception as exc:  # a report must never fail the run
             checked = {"error": str(exc)}
+        # The whole-graph steps (groups, centrality, family links) take ~25 minutes of Render's 0.15 CPU
+        # on 37,000 nodes, and every request waits behind them. The daily job computes them too, so a
+        # start-up skips each one that is fresher than DERIVED_MIN_INTERVAL_HOURS (derived_age).
         net = None
         try:   # detected groups (#28): group_id on the nodes, `PIPELINE groups` with the curated score
             from . import groups
-            net = groups.Network.read(g)       # read once, for the groups and the centrality (#29)
-            found = groups.detect(net=net)
-            written = groups.write_communities(g, found)
-            written["curated"] = {s["dataset"]: s["score"] for s in groups.curated_score(g, found)}
-            log.info("PIPELINE groups: %s", json.dumps(written, ensure_ascii=False))
+            if not _skip_derived(g, "groups", force):
+                net = groups.Network.read(g)       # read once, for the groups and the centrality (#29)
+                found = groups.detect(net=net)
+                written = groups.write_communities(g, found)
+                written["curated"] = {s["dataset"]: s["score"] for s in groups.curated_score(g, found)}
+                log.info("PIPELINE groups: %s", json.dumps(written, ensure_ascii=False))
         except Exception as exc:  # nor may group detection
             log.warning("PIPELINE groups failed: %s", exc)
         try:   # network centrality (#29): centrality_* on the nodes, `PIPELINE centrality` with the top
             from . import centrality
-            written = centrality.write(g, centrality.compute(g, net=net))
-            log.info("PIPELINE centrality: %s", json.dumps(written, ensure_ascii=False))
+            if not _skip_derived(g, "centrality", force):
+                written = centrality.write(g, centrality.compute(g, net=net))
+                log.info("PIPELINE centrality: %s", json.dumps(written, ensure_ascii=False))
         except Exception as exc:  # nor may the centrality
             log.warning("PIPELINE centrality failed: %s", exc)
         try:   # trends over time (#30): accumulation alerts, high turnover, the market now
@@ -500,7 +529,8 @@ def _run(force: bool = False) -> None:
             log.warning("PIPELINE officials failed: %s", exc)
         try:   # possible family links (#32): hypotheses from registry patronymics, and the confirmed ones
             from . import relations
-            log.info("PIPELINE relations: %s", json.dumps(relations.refresh(g), ensure_ascii=False))
+            if not _skip_derived(g, relations.STORE_KEY, force):
+                log.info("PIPELINE relations: %s", json.dumps(relations.refresh(g), ensure_ascii=False))
         except Exception as exc:  # nor the family-link counts
             log.warning("PIPELINE relations failed: %s", exc)
         try:   # market data (#31): prices, market caps, the largest companies
