@@ -305,9 +305,10 @@ def resolution(min_companies: int = Query(6, ge=2), min_sectors: int = Query(4, 
     """The entity-resolution review queue (issue #6, review.py): initial-form people a
     full registry name may stand for (`ambiguous_people`, #36), nodes that may be several
     people (`suspicious_people`) and keys that may be one entity (`possible_duplicates`).
-    Items a reviewer decided or dismissed are left out."""
+    Items a reviewer decided or dismissed are left out. On the live graph this is the queue the
+    daily job stored (`computed_at`), never computed on the request (review.served_queue)."""
     from . import review
-    return _covered("resolution", review.queue(g(), min_companies, min_sectors))
+    return _covered("resolution", review.served_queue(g(), min_companies, min_sectors))
 
 
 # ---- concentration (issue #7) and data quality (issue #8): quality.py ------------------

@@ -313,28 +313,12 @@ def refresh(g) -> dict:
     return {"candidates": len(cands), "confirmed": len(in_force(g))}
 
 
-# The stored list is large (2,000 pairs, ~2.7 MB of JSON on Aura, 2026-11-28) and every person or
-# company click needs it. memo.py drops its copy on any write in this process (the start-up run
-# writes all the time), so the parsed list is kept here too, under the time it was stored: a click
-# reads only that timestamp, and the list itself again only after a refresh stored a new one.
-_parsed: dict[int, tuple[str, list[dict]]] = {}
-
-
 def _stored(g) -> list[dict]:
-    import json
-    stamp = g.run("MATCH (m:Meta {key: $k}) RETURN toString(m.computed_at) AS t", k=STORE_KEY)
-    t = stamp[0]["t"] if stamp else None
-    hit = _parsed.get(id(g))
-    if t is not None and hit and hit[0] == t:
-        return hit[1]
-    rows = g.run("MATCH (m:Meta {key: $k}) RETURN m.candidates AS c, toString(m.computed_at) AS t", k=STORE_KEY)
-    try:
-        out = json.loads(rows[0]["c"]) if rows and rows[0]["c"] else []
-    except (TypeError, ValueError):
-        return []
-    if rows and rows[0]["t"] is not None:
-        _parsed[id(g)] = (rows[0]["t"], out)
-    return out
+    """The stored list (2,000 pairs, ~2.7 MB of JSON on Aura, 2026-11-28), parsed once per refresh
+    (memo.meta_json): every person or company click needs it."""
+    from . import memo
+    value, _t = memo.meta_json(g, STORE_KEY, "candidates")
+    return value or []
 
 
 def stored_candidates(g) -> list[dict]:

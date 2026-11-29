@@ -710,11 +710,14 @@ const act = (label, payload) => `<button data-act="${esc(JSON.stringify(payload)
 let rvStatus = null;
 async function showReview() {
   const ul = document.getElementById('analysis');
-  ul.innerHTML = tr('<li class="meta">Ачаалж байна…</li>');
+  ul.innerHTML = `<li class="meta" data-loading>${LOADING()}</li>`;
   const [q, st, ds] = await Promise.all([api('/api/analysis/resolution'), api('/api/review/status'),
                                          api('/api/review/decisions')]);
   rvStatus = st;
-  let html = covLine(q.coverage) + (st.writable ? '' : tr('<li class="meta">Зөвхөн харах горим: шийдвэр гаргахад серверт REVIEW_PASSWORD тохируулна.</li>'));
+  // the queue the daily job stored (review.served_queue): when, or that it has not been computed yet
+  let html = covLine(q.coverage) + (q.computed_at ? L`<li class="meta">Дарааллыг тооцсон: ${esc(q.computed_at.slice(0, 16).replace('T', ' '))} UTC</li>` : '') +
+    (q.stored === false && !q.ambiguous_people.length && !q.suspicious_people.length && !q.possible_duplicates.length
+      ? tr('<li class="meta">Дарааллыг өдөр бүрийн шалгалт тооцож хадгална: одоогоор хадгалаагүй байна.</li>') : '') + (st.writable ? '' : tr('<li class="meta">Зөвхөн харах горим: шийдвэр гаргахад серверт REVIEW_PASSWORD тохируулна.</li>'));
   const pend = st.pending_export || {};
   if (pend.identity || pend.reviewed)
     html += L`<li class="meta">Git-д ороогүй шийдвэр: ${pend.identity + pend.reviewed} (review-export)</li>`;
@@ -803,14 +806,12 @@ document.getElementById('btnReview').onclick = showReview;
 // An analysis button says at once that its list is loading (on Render's free plan a list can take a
 // while, longer while the start-up run is busy), and says so if the list could not be loaded,
 // instead of leaving the old list or nothing. Each view replaces the spinner when its answer arrives.
-let analysisSeq = 0;
 document.getElementById('analysisBtns').addEventListener('click', ev => {
   if (!ev.target.closest('button')) return;
-  analysisSeq++;
-  document.getElementById('analysis').innerHTML = `<li class="meta" data-loading="${analysisSeq}">${LOADING()}</li>`;
+  document.getElementById('analysis').innerHTML = `<li class="meta" data-loading>${LOADING()}</li>`;
 }, true);
 window.addEventListener('unhandledrejection', () => {
-  const el = document.querySelector(`#analysis [data-loading="${analysisSeq}"]`);
+  const el = document.querySelector('#analysis > [data-loading]');
   if (el) el.outerHTML = tr('<li class="meta">Ачаалж чадсангүй. Дахин оролдоно уу.</li>');
 });
 

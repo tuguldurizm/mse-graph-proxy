@@ -218,7 +218,9 @@ WITH x, r, c,
      // source reports the first time it covers a company is that source's baseline
      coalesce(r.baseline, false) OR coalesce(r.opened_run = c.first_run, r.first_seen = c.first_seen, false)
        AS initial
-WITH x, r, c, opened AND NOT initial AS opened, closed
+// a holder search's stake that the company's registry page didn't show (graph.py,
+// holder_search.add_companies) was never confirmed: its closing is no sale
+WITH x, r, c, opened AND NOT initial AS opened, closed AND NOT coalesce(r.unconfirmed, false) AS closed
 WHERE opened OR closed
 RETURN type(r) AS rel, x.key AS key, x.name AS name, c.ticker AS ticker, c.name AS company,
        r.title AS title, r.role AS role, r.role_std AS role_std, r.post AS post, r.percent AS percent, r.shares AS shares, r.as_of AS as_of,
