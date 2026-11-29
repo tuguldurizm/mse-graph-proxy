@@ -16,10 +16,14 @@ register number. So, for each holder:
    (`page=` is ignored), so a holder with more holdings than that shows its first ones;
 2. for each company the graph doesn't have yet (by name), one request for a record page
    to get its register number (cached in (:HoldingLead) nodes, never asked twice);
-3. the numbers become discovery leads (kind "holding", discovery.frontier) one step
-   deeper than the holder, so the regular discovery run reads those registry pages,
-   adds the companies with their owners and officers, and those people are searched in
-   their turn. That is how the graph grows by itself.
+3. each company the graph doesn't have is added to it at the end of the run
+   (`add_companies`, since 2026-11-29): an unlisted company "~<reg no>" with the holder's
+   stake, one step deeper than the holder, without waiting for its registry page. Its
+   page is still unread, so the next discovery run reads it first and adds its other
+   owners, its officers and its owner chain, and those people are searched in their
+   turn. That is how the graph grows by itself. (A company whose name the graph already
+   has stays a discovery lead, kind "holding", so discovery decides whether it is the
+   same company.)
 
 An organisation's search also returns the organisation's own registry entry: when exactly
 one entity has its name and the graph has no register number for it, that number becomes
@@ -52,6 +56,7 @@ from urllib.parse import quote
 
 from . import opendatalab
 from .config import settings
+from .models import Company, Dataset, Shareholding
 from .normalize import clean, entity_key, person_name
 
 log = logging.getLogger(__name__)
@@ -371,13 +376,117 @@ def search(g, fetcher=None, minutes: float = DEFAULT_MINUTES, quota="auto", ever
         report["unconfirmed"] = len(empty)
         for _, u in empty:
             forget(u)
+    # what this run and earlier ones found goes into the graph now; discovery fills it in
+    put = add_companies(g)
+    report["added"], report["skipped"] = put["added"], put["skipped"]
     report["left"] = len(g.holder_targets(every_days)) if not keys else 0
     return report
+
+
+def _stake(h: dict, ticker: str) -> Shareholding | None:
+    """The stake a search record shows: its holder (the graph node it was searched for)
+    holds part of `ticker`. None when the loader would not link it to that same node
+    (the holder is gone, or its name no longer gives its key), so no namesake is made."""
+    name = clean(h.get("name") or "")
+    if not h.get("label") or not name:
+        return None
+    # no as_of: a dated stake would outrank the registry page's own (older) date, and that
+    # page is what keeps the stake up to date once discovery reads it
+    sh = Shareholding(company_ticker=ticker, holder_name=name,
+                      source=record_url(h["record"], h.get("model") or "CFounder"))
+    key = h.get("key") or h["holder_key"]          # the holder node's key now
+    if h["label"] == "Company":
+        sh.holder_ticker = h["ticker"]
+    elif h["label"] == "Person":
+        if person_name(name).key != key:
+            return None
+        sh.holder_type = "person"
+    else:
+        if entity_key(name, "organization") != key:
+            return None
+        sh.holder_type = "organization"
+    return sh
+
+
+def add_companies(g, today: str | None = None) -> dict:
+    """Put the companies holder searches found into the graph right away, instead of
+    waiting for discovery to read their registry pages.
+
+    A search record already says that its holder holds part of a company, and its record
+    page gave the company's register number. So each company the graph doesn't have yet
+    becomes an unlisted company ("~<reg no>", its name as the record gives it) with that
+    stake (no percent: the record has none), the record page as its source. It counts as
+    found by discovery (`discovered_at`, `discovery_depth`: the holder's depth + 1), so it is
+    no change in the news feed. Its registry page is still unread, so the next discovery run
+    reads it first (Graph.unread_companies) and adds its other owners, its officers and its
+    owner chain; the regular registry import re-reads it a seventh at a time after that.
+
+    Left for discovery instead: a company whose name another company in the graph already
+    has (discovery decides whether it is the same one), and a company none of whose holders
+    can be linked any more. No opendatalab.mn request is made.
+
+    Returns {"added": [{"ticker", "name", "reg", "holders"}], "skipped": [{"reg", "name", "why"}]}."""
+    from .discovery import _keys
+    from .graph import new_run_id
+
+    lookup = g.company_lookup()
+    ds, marks = Dataset(), []
+    out: dict = {"added": [], "skipped": []}
+    rows = g.holding_lead_companies()
+    # a holder searched under a key it no longer has: a listed company that got its register
+    # number since (company:<ticker> -> company:<reg no>), an organisation merged into a company
+    moved = g.current_entities([h["holder_key"] for r in rows for h in r["holders"] if not h["label"]])
+    for r in rows:
+        for h in r["holders"]:
+            if not h["label"] and h["holder_key"] in moved:
+                h.update(moved[h["holder_key"]])
+    for row in rows:
+        reg, holders = row["reg"], row["holders"]
+        ticker = "~" + reg
+        names = [clean(h["company"] or "") for h in holders if clean(h["company"] or "")]
+        name = max(names, key=names.count) if names else reg
+        if "reg:" + reg in lookup or any(k in lookup for k in _keys(name)):
+            out["skipped"].append({"reg": reg, "name": name, "why": "name in the graph"})
+            continue
+        stakes, seen = [], set()
+        for h in holders:
+            sh = _stake(h, ticker)
+            if sh and (h.get("key") or h["holder_key"]) not in seen:
+                seen.add(h.get("key") or h["holder_key"])
+                stakes.append(sh)
+        if not stakes:
+            out["skipped"].append({"reg": reg, "name": name, "why": "no holder to link"})
+            continue
+        ds.companies.append(Company(ticker=ticker, name=name, reg_no=reg, listed=False,
+                                    url=opendatalab.registry_url(reg)))
+        ds.shareholdings.extend(stakes)
+        depth = min(int(h["depth"] or 1) for h in holders)
+        via = [s.holder_name for s in stakes][:5]
+        marks.append({"ticker": ticker, "via": via, "depth": depth, "kind": "added"})
+        out["added"].append({"ticker": ticker, "name": name, "reg": reg, "holders": via})
+        for k in _keys(name):
+            lookup.setdefault(k, ticker)
+        lookup["reg:" + reg] = ticker
+    if ds.companies:
+        from datetime import date
+
+        ds.observed_at = today or date.today().isoformat()
+        run = new_run_id()
+        g.load(ds, run=run)
+        g.mark_discovered(marks)
+        # provisional until the company's registry page is read: that list then keeps the
+        # stake (or closes it, as unconfirmed) like the rest of its owners
+        g.run("MATCH ()-[o:OWNS {opened_run: $run}]->() SET o.provisional = true", run=run)
+    for a in out["added"]:
+        log.info("HOLDERS added %s %s (%s), held by %s", a["ticker"], a["name"], a["reg"], ", ".join(a["holders"]))
+    return out
 
 
 def summary(report: dict, names: int = 15) -> dict:
     out = {k: report[k] for k in ("total", "quota", "searched", "holdings", "in_graph", "new", "unresolved",
                                   "self", "empty", "unconfirmed", "requests", "left") if k in report}
+    if "added" in report:
+        out["added_to_graph"] = len(report["added"])
     if report.get("failed"):
         out["failed"] = len(report["failed"])
     top = sorted(report.get("found", []), key=lambda f: -f["new"])[:names]

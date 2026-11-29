@@ -4,7 +4,7 @@
     python -m mse_graph.cli parse-html <dir> [--out data/scraped]
     python -m mse_graph.cli load     <csv-dir> [--wipe] [--date YYYY-MM-DD] [--notify]
     python -m mse_graph.cli stats
-    python -m mse_graph.cli review [--summary]           the entity-resolution review queue (issue #6)
+    python -m mse_graph.cli review [--summary|--refresh] the entity-resolution review queue (#6; --refresh stores it)
     python -m mse_graph.cli review-pending | review-export   decisions made in the UI -> data/overrides/*.csv
     python -m mse_graph.cli relations [--summary]        possible family links from patronymics (#32, hypotheses)
     python -m mse_graph.cli officials [--summary] [--min-companies N] [--listed] [--matches]
@@ -165,6 +165,8 @@ def main(argv=None):
     sub.add_parser("stats")
     p = sub.add_parser("review", help="the entity-resolution review queue (issue #6), as JSON")
     p.add_argument("--summary", action="store_true", help="counts only")
+    p.add_argument("--refresh", action="store_true",
+                   help="compute the queue and store it for the site (the daily job); prints the counts")
     sub.add_parser("review-pending", help="review decisions in the graph that the overrides files lack")
     sub.add_parser("review-export",
                    help="write the review decisions into data/overrides/identity.csv, reviewed.csv and relations.csv")
@@ -560,8 +562,11 @@ def main(argv=None):
             _print(layout.repair_nested(g, dry_run=args.dry_run, force=args.force))
         elif args.cmd == "review":
             from . import review
-            q = review.queue(g)
-            _print(q["counts"] if args.summary else q)
+            if args.refresh:
+                _print(review.refresh(g))
+            else:
+                q = review.queue(g)
+                _print(q["counts"] if args.summary else q)
         elif args.cmd == "review-pending":
             from . import relations, review
             _print({**review.pending(g), "relations": relations.pending(g)})
@@ -1104,7 +1109,8 @@ def _holders_cmd(args):
             for t in due[:limit or 50][:50]:
                 print(f"  {t['kind']:<12} depth {t['depth']}  {t['query']}"
                       f"{'  (last ' + t['searched_at'] + ')' if t['searched_at'] else ''}")
-            print(f"{len(g.holding_leads())} companies found by earlier searches wait for discovery")
+            print(f"{len(g.holding_lead_companies())} companies found by earlier searches are not in the graph "
+                  "yet; the next search run adds them")
             return
         if not minutes and minutes != 0:
             minutes = holder_search.DEFAULT_MINUTES
@@ -1127,8 +1133,13 @@ def _holders_cmd(args):
                     print(f"    {c}")
         print(f"searched {report['searched']} of {report['due']} holders due ({report['total']} in all, "
               f"quota {report['quota'] or 'none'}): {report['holdings']} holdings, {report['in_graph']} already in "
-              f"the graph, {report['new']} new companies for discovery, {report['unresolved']} unresolved, "
+              f"the graph, {report['new']} new companies, {report['unresolved']} unresolved, "
               f"{report['empty']} with no result; {report['requests']} requests; {report['left']} holders still due")
+        if report.get("added") or report.get("skipped"):
+            print(f"added to the graph now: {len(report['added'])} companies found by this and earlier searches, "
+                  f"each with the holder that led to it; discovery reads their registry pages next"
+                  + (f" ({len(report['skipped'])} left to discovery: name already in the graph or no holder "
+                     "to link)" if report.get("skipped") else ""))
         if report["unconfirmed"]:
             print(f"{report['unconfirmed']} searches at the end came back with no result and no real page followed "
                   "to confirm them: those holders stay due")

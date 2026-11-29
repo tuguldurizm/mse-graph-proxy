@@ -50,6 +50,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
+import json
 import os
 import re
 from datetime import datetime, timezone
@@ -342,6 +343,67 @@ def queue(g, min_companies: int = MIN_COMPANIES, min_sectors: int = MIN_SECTORS)
     counts = {r: sum(1 for p in amb if p["reason"] == r) for r in ("several_at_company", "no_shared_company")}
     counts.update({"suspicious_people": len(sus), "possible_duplicates": len(dup)})
     return {"ambiguous_people": amb, "suspicious_people": sus, "possible_duplicates": dup, "counts": counts}
+
+
+# ---- the stored queue (2026-11-29) -------------------------------------------------------
+# queue() reads every person and organisation: on the ~35,000 people of 2026-11-29 that is ~60 MB
+# of JSON from Aura and several hundred MB in Python, which Render's 512 MB instance can't hold
+# ("Review analysis is still not loading"). The daily job computes it (`cli review --refresh`) and
+# stores it on (:Meta {key: 'review_queue'}); the site serves that, minus what was decided since.
+# Only a small graph (tests, the demo) is still computed on the request.
+
+STORE_KEY = "review_queue"
+
+
+def live_max_people() -> int:
+    try:
+        return int(os.environ.get("REVIEW_LIVE_MAX_PEOPLE", "5000"))
+    except ValueError:
+        return 5000
+
+
+def refresh(g) -> dict:
+    """Compute the queue and store it (the daily job). Returns its counts."""
+    q = queue(g)
+    g.run("MERGE (m:Meta {key: $k}) SET m.queue = $q, m.computed_at = datetime(), m.counts = $c",
+          k=STORE_KEY, q=json.dumps(q, ensure_ascii=False), c=json.dumps(q["counts"]))
+    return q["counts"]
+
+
+def _keys(p: dict) -> list[str]:
+    return [p["a"]["key"], p["b"]["key"]] if "a" in p else [p["key"]]
+
+
+def served_queue(g, min_companies: int = MIN_COMPANIES, min_sectors: int = MIN_SECTORS) -> dict:
+    """What /api/analysis/resolution serves: the stored queue without the items decided since and
+    the nodes merged away since (`computed_at` says when it was computed), or on a small graph with
+    nothing stored, the live queue. A large graph with nothing stored gets an empty queue and
+    `stored: false` (the next daily job fills it). The thresholds apply to a live queue only."""
+    from . import memo
+    stored, t = memo.meta_json(g, STORE_KEY, "queue")
+    if stored is None:
+        people = g.run("MATCH (p:Person) RETURN count(p) AS n")[0]["n"]
+        if people <= live_max_people():
+            return {**queue(g, min_companies, min_sectors), "computed_at": None, "stored": False}
+        return {"ambiguous_people": [], "suspicious_people": [], "possible_duplicates": [],
+                "counts": {"several_at_company": 0, "no_shared_company": 0, "suspicious_people": 0,
+                           "possible_duplicates": 0},
+                "computed_at": None, "stored": False}
+    done = reviewed_items(g)
+    every = [k for part in ("ambiguous_people", "suspicious_people", "possible_duplicates")
+             for p in stored[part] for k in _keys(p)]
+    alive = {r["k"] for r in g.run("UNWIND $ks AS k MATCH (e:Entity {key: k}) RETURN DISTINCT k", ks=every)}
+
+    def keep(p: dict) -> bool:
+        return p["item"] not in done and all(k in alive for k in _keys(p))
+
+    amb = [p for p in stored["ambiguous_people"] if keep(p)]
+    sus = [p for p in stored["suspicious_people"] if keep(p)]
+    dup = [p for p in stored["possible_duplicates"] if keep(p)]
+    counts = {r: sum(1 for p in amb if p["reason"] == r) for r in ("several_at_company", "no_shared_company")}
+    counts.update({"suspicious_people": len(sus), "possible_duplicates": len(dup)})
+    return {"ambiguous_people": amb, "suspicious_people": sus, "possible_duplicates": dup, "counts": counts,
+            "computed_at": t, "stored": True}
 
 
 # ---- actions ---------------------------------------------------------------------------

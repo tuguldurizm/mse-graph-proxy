@@ -9,13 +9,14 @@ and each run:
 
 1. lists the numbers to read next (`frontier`), in this order:
    * companies already in the graph whose registry page was never read (a new
-     listing, a newly added hand-curated company);
+     listing, a newly added hand-curated company, a company holder search added:
+     holder_search.add_companies);
    * the numbers in data/discovery/seeds.csv;
    * owners in the chains that the graph has no company for, the shallowest first,
      up to `max_depth` steps away from the companies the graph started with;
-   * companies that holder searches found (holder_search.py: a person's or an
-     organisation's other holdings, from Open Data Lab's name search), one step deeper
-     than the holder, the closest first;
+   * companies that holder searches found but didn't add, because the graph has a
+     company of that name (holder_search.py), one step deeper than the holder, the
+     closest first;
 2. reads up to `budget` of those pages, one every 11 s like every opendatalab.mn
    request, and loads each one (`discover`):
    * a company the graph already has (its own number, or the page's name matches a

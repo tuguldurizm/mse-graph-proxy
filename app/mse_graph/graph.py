@@ -1963,8 +1963,11 @@ class Graph:
                 SET o.sources = CASE WHEN r.source IN have THEN have ELSE have + r.source END
                 WITH r, o WHERE NOT coalesce(r.as_of =~ $iso AND o.as_of =~ $iso AND r.as_of < o.as_of, false)
                 // another source (e.g. the registry) only adds itself to `sources`: if it
-                // took over `source`, the company's own snapshot could no longer close the edge
-                WITH r, o, r.authoritative OR o.source = r.source OR o.source IS NULL AS owner
+                // took over `source`, the company's own snapshot could no longer close the edge.
+                // A stake only a holder search showed (provisional) is the snapshot's to keep.
+                WITH r, o, r.authoritative OR o.source = r.source OR o.source IS NULL
+                           OR (coalesce(o.provisional, false) AND r.in_snapshot) AS owner
+                SET o.provisional = CASE WHEN r.in_snapshot THEN null ELSE o.provisional END
                 SET o.source = CASE WHEN owner THEN r.source ELSE o.source END,
                     o.as_of = CASE WHEN owner OR (o.as_of IS NULL AND r.percent IS NOT NULL)
                                    THEN coalesce(r.as_of, o.as_of) ELSE o.as_of END
@@ -1994,8 +1997,11 @@ class Graph:
             """
             UNWIND $scopes AS s
             MATCH (e:Entity)-[o:OWNS {current: true}]->(c:Company {ticker: s.ticker})
-            WHERE (o.source = s.prefix OR o.source STARTS WITH s.under) AND NOT e.key IN s.seen
-            SET o.current = false, o.until = $when, o.closed_at = $when, o.closed_run = $run
+            WHERE (o.source = s.prefix OR o.source STARTS WITH s.under OR coalesce(o.provisional, false))
+              AND NOT e.key IN s.seen
+            SET o.current = false, o.until = $when, o.closed_at = $when, o.closed_run = $run,
+                // a holder search's stake the company's own list doesn't show: not a sale
+                o.unconfirmed = CASE WHEN coalesce(o.provisional, false) THEN true END
             RETURN count(o) AS n
             """,
             scopes=scopes, when=when, run=run,
@@ -2607,6 +2613,50 @@ class Graph:
                    [x IN hs | x.holder_name][..5] AS via, size(hs) AS holders
             ORDER BY depth, holders DESC, reg
             """, after=_days_ago(retry_days), max_depth=max_depth)
+
+    def holding_lead_companies(self) -> list[dict]:
+        """The companies holder searches found that the graph has no company for yet, with
+        who holds them: {"reg", "holders": [{"record", "model", "company", "holder_key",
+        "holder_name", "since", "depth", "label", "ticker", "name"}]}. `label` is the holder
+        node's ("Company" / "Person" / "Organization"; None when it is gone), `ticker` a
+        holding company's, `name` the holder node's current name. An organisation's own
+        registry entry (role "self") is no holding and is left out."""
+        return self.run(
+            """
+            MATCH (h:HoldingLead) WHERE h.reg IS NOT NULL AND coalesce(h.role, '') <> 'self'
+              AND NOT EXISTS { MATCH (x:Company) WHERE x.register_no = h.reg }
+            OPTIONAL MATCH (e:Entity {key: h.holder_key})
+            WITH h, e ORDER BY h.reg, h.depth, h.record
+            RETURN h.reg AS reg, collect({
+                record: h.record, model: h.model, company: h.company, holder_key: h.holder_key,
+                holder_name: h.holder_name, since: h.since, depth: h.depth,
+                label: CASE WHEN e IS NULL THEN null WHEN e:Company THEN 'Company'
+                            WHEN e:Person THEN 'Person' ELSE 'Organization' END,
+                ticker: CASE WHEN e:Company THEN e.ticker END, name: e.name, key: e.key}) AS holders
+            ORDER BY reg
+            """)
+
+    def current_entities(self, keys: list[str]) -> dict[str, dict]:
+        """The node each of `keys` names now: an old company key (`company:<ticker>` before the
+        company got its register number, a former ticker), an organisation merged into a
+        company (its `org:` key is one of the company's aliases) or a merged person
+        (`former_keys`). old key -> {"key", "label", "ticker", "name"}; unknown keys are left out."""
+        if not keys:
+            return {}
+        rows = self.run(
+            """
+            UNWIND $keys AS k
+            MATCH (e:Entity)
+            WHERE e.key = k OR k IN coalesce(e.former_keys, [])
+               OR (e:Company AND (k IN coalesce(e.aliases, []) OR k = 'company:' + e.ticker
+                   OR k IN [t IN coalesce(e.former_tickers, []) | 'company:' + t]))
+            WITH k, e ORDER BY e.key = k DESC, e:Company DESC, e.key
+            WITH k, collect(e)[0] AS e
+            RETURN k, e.key AS key, e.name AS name,
+                   CASE WHEN e:Company THEN 'Company' WHEN e:Person THEN 'Person' ELSE 'Organization' END AS label,
+                   CASE WHEN e:Company THEN e.ticker END AS ticker
+            """, keys=sorted(set(keys)))
+        return {r["k"]: {x: r[x] for x in ("key", "label", "ticker", "name")} for r in rows}
 
     def _merge_orgs_into_companies(self):
         rows = self.run(

@@ -65,3 +65,33 @@ def cached(g, name: str, fn: Callable[..., Any], *args) -> Any:
         with _lock:
             _store[key] = (gen, time.monotonic(), value)
         return value
+
+
+# ---- results the pipeline or the daily job stored on a (:Meta) node as JSON ---------------------
+# (relations' candidates, the review queue). They can be large (MB), so the parsed value is kept
+# under the node's `computed_at`: a request reads only that timestamp, the value again only after
+# a new one was stored. Not dropped by writes (Graph.generation): the timestamp says when it changed.
+_meta: dict[tuple, tuple[str, Any]] = {}
+
+
+def meta_json(g, key: str, field: str):
+    """(value, computed_at) of the JSON in `field` of (:Meta {key}); (None, None) if none is stored.
+    `field` is a property name from the code, never user input. Callers must not change the value."""
+    import json
+    stamp = g.run("MATCH (m:Meta {key: $k}) RETURN toString(m.computed_at) AS t", k=key)
+    t = stamp[0]["t"] if stamp else None
+    if t is None:
+        return None, None
+    hit = _meta.get((id(g), key))
+    if hit and hit[0] == t:
+        return hit[1], t
+    rows = g.run(f"MATCH (m:Meta {{key: $k}}) RETURN m.{field} AS v, toString(m.computed_at) AS t", k=key)
+    try:
+        value = json.loads(rows[0]["v"]) if rows and rows[0]["v"] else None
+    except (TypeError, ValueError):
+        return None, None
+    t = rows[0]["t"]
+    if value is not None and t is not None:
+        with _lock:
+            _meta[(id(g), key)] = (t, value)
+    return value, t
