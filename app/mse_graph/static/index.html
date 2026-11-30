@@ -87,6 +87,8 @@
   .spark { display:block; width:100%; height:44px; color:var(--accent); }
   .spark .axis { stroke:var(--line); }
   .sorts button.on { border-color:var(--accent); color:var(--accent); }
+  .rvtabs { justify-content:flex-start; }
+  .cat { color:var(--muted); font-size:11px; text-transform:uppercase; letter-spacing:.04em; margin-top:10px; }
   a.dossier { font-size:12px; padding:3px 8px; border:1px solid var(--line); border-radius:6px; color:var(--accent); text-decoration:none; }
   a.dossier:hover { border-color:var(--accent); }
   .flag { font-size:11px; padding:0 5px; border-radius:8px; border:1px solid var(--accent); color:var(--accent); margin-left:4px; }
@@ -155,39 +157,50 @@
 
   <h2>Шинжилгээ / Analysis</h2>
   <div id="analysisBtns">
+  <div class="cat">Хүмүүс, удирдлага</div>
   <div class="row">
     <button data-a="interlocks">Олон компанид ажилладаг хүмүүс</button>
-    <button data-a="common-owners">Нийтлэг эзэмшигчид</button>
     <button data-a="board-overlap">ТУЗ давхцал</button>
     <button data-a="moves">Компани сольсон хүмүүс</button>
-    <button id="btnChanges">Сүүлийн өөрчлөлтүүд</button>
+    <button id="btnTurnover">Удирдлагын солилцоо</button>
+    <button id="btnOfficials" title="Хөрөнгө, орлогын мэдүүлэгтээ компанийг дурдсан нийтийн албан тушаалтан (Open Data Lab, issue #9)">Нийтийн албан тушаалтан</button>
   </div>
+  <div class="cat">Эзэмшил, хяналт</div>
   <div class="row">
+    <button data-a="common-owners">Нийтлэг эзэмшигчид</button>
+    <button id="btnConc">Эзэмшлийн төвлөрөл</button>
+    <button id="btnGroups">Хяналтын бүлэг</button>
     <button data-g="structure">Тойрог / хөндлөн эзэмшил</button>
+    <button id="btnAccum">Хувьцаа хуримтлуулалт</button>
+  </div>
+  <div class="cat">Засаглалын эрсдэл</div>
+  <div class="row">
     <button data-g="conflicts">Ашиг сонирхлын зөрчил</button>
     <button data-g="state">Төрийн оролцоо</button>
-    <button id="btnReview">Нэгтгэлийн хяналт / Review</button>
   </div>
+  <div class="cat">Сүлжээний бүтэц</div>
   <div class="row">
-    <button id="btnConc">Эзэмшлийн төвлөрөл</button>
-    <button id="btnQuality">Өгөгдлийн чанар</button>
-  </div>
-  <div class="row">
-    <button id="btnGroups">Хяналтын бүлэг</button>
     <button id="btnCommunities">Илрүүлсэн бүлгүүд</button>
     <button id="btnCentrality">Гол зангилаа / Brokers</button>
   </div>
-  <div class="row">
-    <button id="btnTurnover">Удирдлагын солилцоо</button>
-    <button id="btnAccum">Хувьцаа хуримтлуулалт</button>
-    <button id="btnTrends">Зах зээлийн чиг хандлага</button>
-  </div>
+  <div class="cat">Зах зээл, өөрчлөлт</div>
   <div class="row">
     <button id="btnMarket">Ханш, зах зээлийн үнэлгээ</button>
-    <button id="btnOfficials" title="Хөрөнгө, орлогын мэдүүлэгтээ компанийг дурдсан нийтийн албан тушаалтан (Open Data Lab, issue #9)">Нийтийн албан тушаалтан</button>
+    <button id="btnTrends">Зах зээлийн чиг хандлага</button>
+    <button id="btnChanges">Сүүлийн өөрчлөлтүүд</button>
   </div>
   </div>
   <ul id="analysis"></ul>
+
+  <h2>Админ / Admin</h2>
+  <div class="meta">Өгөгдлийг шалгаж засах хэрэгсэл: хүний нэгтгэлийн шийдвэр нь нууц үгтэй.</div>
+  <div id="adminBtns">
+  <div class="row">
+    <button id="btnReview">Нэгтгэлийн хяналт / Review</button>
+    <button id="btnQuality">Өгөгдлийн чанар</button>
+  </div>
+  </div>
+  <ul id="admin"></ul>
 </aside>
 <main>
   <div id="net"></div>
@@ -707,13 +720,30 @@ const reviewPw = (ask = true) => {
 };
 const nameLink = (key, name) => `<span class="name" data-open="${esc(key)}">${esc(dnS(name) || key)}</span>`;
 const act = (label, payload) => `<button data-act="${esc(JSON.stringify(payload))}">${esc(label)}</button>`;
-let rvStatus = null;
-async function showReview() {
-  const ul = document.getElementById('analysis');
-  ul.innerHTML = `<li class="meta" data-loading>${LOADING()}</li>`;
-  const [q, st, ds] = await Promise.all([api('/api/analysis/resolution'), api('/api/review/status'),
-                                         api('/api/review/decisions')]);
+let rvStatus = null, rvData = null, rvTab = 'ambiguous';
+// the queue in a few categories, one tab each: three kinds of identity question, family links, the decisions taken
+const RV_TABS = [
+  ['ambiguous', tr('Эцгийн нэрийн үсэг'), tr('Эцгийн нэрийн үсэг нь хэд хэдэн бүтэн нэрд тохирох хүмүүс: аль хүн болохыг сонгоно.')],
+  ['suspicious', tr('Сэжигтэй нэгтгэл'), tr('Нэг хүн гэж нэгтгэсэн ч олон компани, салбарт байгаа тул хоёр өөр хүн байж магадгүй.')],
+  ['duplicates', tr('Давхардал'), tr('Нэр нь бараг ижил хоёр бичлэг: нэг хүн бол нэгтгэнэ.')],
+  ['relations', tr('Ураг төрөл'), tr('Ураг төрлийн байж болох холбоо (таамаг, #32)')],
+  ['decisions', tr('Шийдвэрүүд'), tr('Гаргасан шийдвэрүүд (сүүлийн 30): алийг нь ч буцааж болно.')],
+];
+// the queue, its status, the decisions and the family-link candidates, read once; a tab only redraws
+async function loadReview() {
+  const [q, st, ds, rel] = await Promise.all([api('/api/analysis/resolution'), api('/api/review/status'),
+    api('/api/review/decisions'), api('/api/review/relations').catch(e => ({ error: e.message }))]);
   rvStatus = st;
+  rvData = { q, st, ds, rel, groups: [...new Map(ds.map(d => [d.group, d])).values()].slice(0, 30) };
+}
+async function showReview(tab, reload = true) {
+  const ul = document.getElementById('admin');
+  if (tab) rvTab = tab;
+  if (reload || !rvData) { ul.innerHTML = `<li class="meta" data-loading>${LOADING()}</li>`; await loadReview(); }
+  const { q, st, rel, groups } = rvData;
+  const counts = { ambiguous: q.ambiguous_people.length, suspicious: q.suspicious_people.length,
+                   duplicates: q.possible_duplicates.length, relations: rel.error ? '?' : rel.candidates.length,
+                   decisions: groups.length };
   // the queue the daily job stored (review.served_queue): when, or that it has not been computed yet
   let html = covLine(q.coverage) + (q.computed_at ? L`<li class="meta">Дарааллыг тооцсон: ${esc(q.computed_at.slice(0, 16).replace('T', ' '))} UTC</li>` : '') +
     (q.stored === false && !q.ambiguous_people.length && !q.suspicious_people.length && !q.possible_duplicates.length
@@ -721,41 +751,37 @@ async function showReview() {
   const pend = st.pending_export || {};
   if (pend.identity || pend.reviewed)
     html += L`<li class="meta">Git-д ороогүй шийдвэр: ${pend.identity + pend.reviewed} (review-export)</li>`;
-  html += group(L`Эргэлзээтэй эцгийн нэрийн үсэгтэй хүмүүс (${q.ambiguous_people.length})`);
-  html += q.ambiguous_people.map(p => `<li class="rv">${nameLink(p.key, p.name)}
+  html += `<li class="sorts rvtabs">${RV_TABS.map(([id, label]) =>
+    `<button data-rv-tab="${id}"${id === rvTab ? ' class="on"' : ''}>${esc(label)} (${counts[id]})</button>`).join('')}</li>`;
+  html += `<li class="meta" style="cursor:default">${esc(RV_TABS.find(t => t[0] === rvTab)[2])}</li>`;
+  html += RV_VIEW[rvTab](rvData);
+  ul.innerHTML = html;
+}
+const RV_VIEW = {
+  ambiguous: ({ q }) => q.ambiguous_people.map(p => `<li class="rv">${nameLink(p.key, p.name)}
       <span class="meta">${p.companies.map(esc).join(', ')} · ${esc(RV_REASON[p.reason] || p.reason)}</span>
       ${p.candidates.map(c => `<div class="meta">≈ ${nameLink(c.key, c.name)} (${c.companies.map(esc).join(', ')})</div>`).join('')}
       <div class="acts">${p.candidates.map(c => act(`= ${c.name}`, {action: 'merge', key: p.key, into: c.key})).join('')}
-        ${act(tr('Тусдаа хүн'), {action: 'keep_apart', key: p.key})}</div></li>`).join('') || tr('<li class="meta">Алга</li>');
-  html += group(L`Нэг хүн мөн эсэх нь сэжигтэй (${q.suspicious_people.length})`);
-  html += q.suspicious_people.map(p => `<li class="rv">${nameLink(p.key, p.name)}
+        ${act(tr('Тусдаа хүн'), {action: 'keep_apart', key: p.key})}</div></li>`).join('') || tr('<li class="meta">Алга</li>'),
+  suspicious: ({ q }) => q.suspicious_people.map(p => `<li class="rv">${nameLink(p.key, p.name)}
       <span class="meta">${p.reasons.map(r => esc(RV_REASON[r] || r)).join(' · ')}${p.full_names.length ? ' · ' + p.full_names.map(n => esc(dnS(n))).join(', ') : ''}</span>
       <div class="meta">${p.companies.map(c => `${esc(coName(c))}${c.sector ? ' (' + esc(secName(c.sector)) + ')' : ''}`).join(', ')}</div>
       <div class="acts">${p.companies.map(c => act(L`${coName(c)}: өөр хүн`,
           {action: 'split', key: p.key, companies: [c.ticker]})).join('')}
-        ${act(tr('Нэг хүн, зөв'), {action: 'dismiss', item: p.item})}</div></li>`).join('') || tr('<li class="meta">Алга</li>');
-  html += group(L`Давхардсан байж магадгүй (${q.possible_duplicates.length})`);
-  html += q.possible_duplicates.map(p => `<li class="rv">${nameLink(p.a.key, p.a.name)} ↔ ${nameLink(p.b.key, p.b.name)}
+        ${act(tr('Нэг хүн, зөв'), {action: 'dismiss', item: p.item})}</div></li>`).join('') || tr('<li class="meta">Алга</li>'),
+  duplicates: ({ q }) => q.possible_duplicates.map(p => `<li class="rv">${nameLink(p.a.key, p.a.name)} ↔ ${nameLink(p.b.key, p.b.name)}
       <span class="meta">${esc(RV_REASON[p.reason] || p.reason)}${p.shared.length ? tr(' · хамтын: ') + p.shared.map(esc).join(', ') : ''}</span>
       <div class="meta">${esc(p.a.companies.join(', '))} | ${esc(p.b.companies.join(', '))}</div>
       <div class="acts">${act(tr('Нэгтгэх'), {action: 'merge', key: p.suggest.merge, into: p.suggest.into})}
-        ${act(tr('Өөр'), {action: 'dismiss', item: p.item})}</div></li>`).join('') || tr('<li class="meta">Алга</li>');
-  // possible family links (issue #32): public hypotheses since 2026-11-27; confirming needs the password
-  html += group(tr('Ураг төрлийн байж болох холбоо (таамаг, #32)'));
-  html += tr('<li id="relBox" class="meta">Ачаалж байна…</li>');
-  const groups = [...new Map(ds.map(d => [d.group, d])).values()].slice(0, 30);
-  html += group(L`Шийдвэрүүд (${groups.length})`);
-  html += groups.map(d => `<li class="rv"><span>${esc(d.action)} · ${esc(d.type === 'identity' ? `${d.before || ''} → ${d.target}` : d.item)}</span>
+        ${act(tr('Өөр'), {action: 'dismiss', item: p.item})}</div></li>`).join('') || tr('<li class="meta">Алга</li>'),
+  relations: ({ rel }) => relationItems(rel),
+  decisions: ({ groups }) => groups.map(d => `<li class="rv"><span>${esc(d.action)} · ${esc(d.type === 'identity' ? `${d.before || ''} → ${d.target}` : d.item)}</span>
       <span class="meta">${esc(d.decided_by)} · ${esc(d.decided_at)}${d.note ? ' · ' + esc(d.note) : ''}</span>
-      <div class="acts">${act(tr('Буцаах'), {action: 'revoke', id: d.group})}</div></li>`).join('') || tr('<li class="meta">Алга</li>');
-  ul.innerHTML = html;
-  await showRelations();
-}
-async function showRelations() {
-  const box = document.getElementById('relBox'); if (!box) return;
-  const r = await fetch('/api/review/relations');
-  if (!r.ok) { box.innerHTML = L`Алдаа: ${r.status}`; return; }
-  const d = await r.json();
+      <div class="acts">${act(tr('Буцаах'), {action: 'revoke', id: d.group})}</div></li>`).join('') || tr('<li class="meta">Алга</li>'),
+};
+// possible family links (issue #32): public hypotheses since 2026-11-27; confirming needs the password
+function relationItems(d) {
+  if (d.error) return L`<li class="meta">Алдаа: ${esc(d.error)}</li>`;
   const w = !!(rvStatus && rvStatus.writable);
   const groupOf = Object.fromEntries(d.decisions.map(x => [x.item, x.group]));
   let html = tr('<li class="meta">Таамаг: эцгийн нэр давхцах нь сул нотолгоо. Баталгаажуулах хүртэл граф, анхааруулгад харагдахгүй.</li>');
@@ -770,7 +796,7 @@ async function showRelations() {
       <span class="meta">${esc(BASIS_MN[c.basis] || c.basis)} · ${esc(c.source)} · ${esc(c.decided_by)} ${esc(c.decided_at)}${c.from === 'file' ? ' · relations.csv' : ''}</span>
       ${w ? `<div class="acts">${c.from === 'review' && groupOf[c.item] ? act(tr('Буцаах'), {action: 'revoke', id: groupOf[c.item]})
         : act(tr('Холбоогүй гэж тэмдэглэх'), {action: 'relate', key: c.a, into: c.b, basis: 'none'})}</div>` : ''}</li>`).join('');
-  box.outerHTML = html;
+  return html;
 }
 async function decide(payload) {
   if (rvStatus && !rvStatus.writable) return alert(tr('Шийдвэр гаргах боломжгүй: серверт REVIEW_PASSWORD тохируулаагүй.'));
@@ -801,18 +827,20 @@ async function decide(payload) {
   try { sessionStorage.setItem('reviewPassword', pw); } catch {}
   await showReview();
 }
-document.getElementById('btnReview').onclick = showReview;
+document.getElementById('btnReview').onclick = () => showReview();
 
 // An analysis button says at once that its list is loading (on Render's free plan a list can take a
 // while, longer while the start-up run is busy), and says so if the list could not be loaded,
 // instead of leaving the old list or nothing. Each view replaces the spinner when its answer arrives.
-document.getElementById('analysisBtns').addEventListener('click', ev => {
-  if (!ev.target.closest('button')) return;
-  document.getElementById('analysis').innerHTML = `<li class="meta" data-loading>${LOADING()}</li>`;
-}, true);
+// The Admin section works the same way, into its own list.
+for (const [btns, out] of [['analysisBtns', 'analysis'], ['adminBtns', 'admin']])
+  document.getElementById(btns).addEventListener('click', ev => {
+    if (!ev.target.closest('button')) return;
+    document.getElementById(out).innerHTML = `<li class="meta" data-loading>${LOADING()}</li>`;
+  }, true);
 window.addEventListener('unhandledrejection', () => {
-  const el = document.querySelector('#analysis > [data-loading]');
-  if (el) el.outerHTML = tr('<li class="meta">Ачаалж чадсангүй. Дахин оролдоно уу.</li>');
+  for (const el of document.querySelectorAll('#analysis > [data-loading], #admin > [data-loading]'))
+    el.outerHTML = tr('<li class="meta">Ачаалж чадсангүй. Дахин оролдоно уу.</li>');
 });
 
 document.getElementById('details').addEventListener('click', ev => {
@@ -820,8 +848,9 @@ document.getElementById('details').addEventListener('click', ev => {
   const n = ev.target.closest('[data-open]'); if (n) return open(n.dataset.open);
   const li = ev.target.closest('li[data-key]'); if (li) open(li.dataset.key);
 });
-document.getElementById('analysis').addEventListener('click', ev => {
+function onListClick(ev) {
   const b = ev.target.closest('button[data-act]'); if (b) return decide(JSON.parse(b.dataset.act));
+  const rt = ev.target.closest('button[data-rv-tab]'); if (rt) return showReview(rt.dataset.rvTab, false);
   const so = ev.target.closest('button[data-sort]'); if (so) return showConcentration(so.dataset.sort);
   const cb = ev.target.closest('button[data-cen-by]'); if (cb) return showCentrality({ by: cb.dataset.cenBy });
   const ck = ev.target.closest('button[data-cen-kind]'); if (ck) return showCentrality({ kind: ck.dataset.cenKind });
@@ -832,7 +861,8 @@ document.getElementById('analysis').addEventListener('click', ev => {
   const gr = ev.target.closest('li[data-group]'); if (gr) return showGroup(gr.dataset.group);
   const cm = ev.target.closest('li[data-community]'); if (cm) return showCommunity(cm.dataset.community);
   const li = ev.target.closest('li[data-key]'); if (li) open(li.dataset.key);
-});
+}
+for (const id of ['analysis', 'admin']) document.getElementById(id).addEventListener('click', onListClick);
 
 let t;
 document.getElementById('q').addEventListener('input', ev => {
@@ -1010,7 +1040,7 @@ function concBlock(r) {
 // ---- data-quality report (issue #8) --------------------------------------------------
 const LEVEL_MN = { error: tr('алдаа'), warn: tr('анхааруулга'), info: tr('тэмдэглэл') };
 async function showQuality() {
-  const ul = document.getElementById('analysis');
+  const ul = document.getElementById('admin');
   ul.innerHTML = tr('<li class="meta">Ачаалж байна…</li>');
   const r = await api('/api/quality');
   let html = covLine(r.coverage);
