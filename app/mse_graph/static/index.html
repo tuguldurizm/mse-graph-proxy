@@ -87,7 +87,7 @@
   .spark { display:block; width:100%; height:44px; color:var(--accent); }
   .spark .axis { stroke:var(--line); }
   .sorts button.on { border-color:var(--accent); color:var(--accent); }
-  .rvtabs { justify-content:flex-start; }
+  #adminBtns button.on { border-color:var(--accent); color:var(--accent); }
   .cat { color:var(--muted); font-size:11px; text-transform:uppercase; letter-spacing:.04em; margin-top:10px; }
   a.dossier { font-size:12px; padding:3px 8px; border:1px solid var(--line); border-radius:6px; color:var(--accent); text-decoration:none; }
   a.dossier:hover { border-color:var(--accent); }
@@ -195,8 +195,19 @@
   <h2>Админ / Admin</h2>
   <div class="meta">Өгөгдлийг шалгаж засах хэрэгсэл: хүний нэгтгэлийн шийдвэр нь нууц үгтэй.</div>
   <div id="adminBtns">
+  <div class="cat">Хүний нэгтгэл</div>
   <div class="row">
-    <button id="btnReview">Нэгтгэлийн хяналт / Review</button>
+    <button data-rv="ambiguous" title="Эцгийн нэрийн үсэг нь хэд хэдэн бүтэн нэрд тохирох хүмүүс">Эцгийн нэрийн үсэг</button>
+    <button data-rv="suspicious" title="Нэг хүн гэж нэгтгэсэн ч хоёр өөр хүн байж магадгүй">Сэжигтэй нэгтгэл</button>
+    <button data-rv="duplicates" title="Нэр нь бараг ижил хоёр бичлэг">Давхардал</button>
+  </div>
+  <div class="cat">Ураг төрөл, шийдвэр</div>
+  <div class="row">
+    <button data-rv="relations">Ураг төрөл</button>
+    <button data-rv="decisions">Шийдвэрүүд</button>
+  </div>
+  <div class="cat">Өгөгдөл</div>
+  <div class="row">
     <button id="btnQuality">Өгөгдлийн чанар</button>
   </div>
   </div>
@@ -721,7 +732,7 @@ const reviewPw = (ask = true) => {
 const nameLink = (key, name) => `<span class="name" data-open="${esc(key)}">${esc(dnS(name) || key)}</span>`;
 const act = (label, payload) => `<button data-act="${esc(JSON.stringify(payload))}">${esc(label)}</button>`;
 let rvStatus = null, rvData = null, rvTab = 'ambiguous';
-// the queue in a few categories, one tab each: three kinds of identity question, family links, the decisions taken
+// the queue in a few categories, one Admin button each: three kinds of identity question, family links, the decisions taken
 const RV_TABS = [
   ['ambiguous', tr('Эцгийн нэрийн үсэг'), tr('Эцгийн нэрийн үсэг нь хэд хэдэн бүтэн нэрд тохирох хүмүүс: аль хүн болохыг сонгоно.')],
   ['suspicious', tr('Сэжигтэй нэгтгэл'), tr('Нэг хүн гэж нэгтгэсэн ч олон компани, салбарт байгаа тул хоёр өөр хүн байж магадгүй.')],
@@ -729,7 +740,7 @@ const RV_TABS = [
   ['relations', tr('Ураг төрөл'), tr('Ураг төрлийн байж болох холбоо (таамаг, #32)')],
   ['decisions', tr('Шийдвэрүүд'), tr('Гаргасан шийдвэрүүд (сүүлийн 30): алийг нь ч буцааж болно.')],
 ];
-// the queue, its status, the decisions and the family-link candidates, read once; a tab only redraws
+// the queue, its status, the decisions and the family-link candidates, read once; another button only redraws
 async function loadReview() {
   const [q, st, ds, rel] = await Promise.all([api('/api/analysis/resolution'), api('/api/review/status'),
     api('/api/review/decisions'), api('/api/review/relations').catch(e => ({ error: e.message }))]);
@@ -751,9 +762,8 @@ async function showReview(tab, reload = true) {
   const pend = st.pending_export || {};
   if (pend.identity || pend.reviewed)
     html += L`<li class="meta">Git-д ороогүй шийдвэр: ${pend.identity + pend.reviewed} (review-export)</li>`;
-  html += `<li class="sorts rvtabs">${RV_TABS.map(([id, label]) =>
-    `<button data-rv-tab="${id}"${id === rvTab ? ' class="on"' : ''}>${esc(label)} (${counts[id]})</button>`).join('')}</li>`;
-  html += `<li class="meta" style="cursor:default">${esc(RV_TABS.find(t => t[0] === rvTab)[2])}</li>`;
+  const [, label, about] = RV_TABS.find(t => t[0] === rvTab);
+  html += group(`${esc(label)} (${counts[rvTab]})`) + `<li class="meta" style="cursor:default">${esc(about)}</li>`;
   html += RV_VIEW[rvTab](rvData);
   ul.innerHTML = html;
 }
@@ -827,7 +837,12 @@ async function decide(payload) {
   try { sessionStorage.setItem('reviewPassword', pw); } catch {}
   await showReview();
 }
-document.getElementById('btnReview').onclick = () => showReview();
+// each kind of review has its own Admin button; the queue is read on the first and after each decision
+document.getElementById('adminBtns').addEventListener('click', ev => {
+  const b = ev.target.closest('button'); if (!b) return;
+  for (const x of document.querySelectorAll('#adminBtns button')) x.classList.toggle('on', x === b);
+  if (b.dataset.rv) showReview(b.dataset.rv, !rvData);
+});
 
 // An analysis button says at once that its list is loading (on Render's free plan a list can take a
 // while, longer while the start-up run is busy), and says so if the list could not be loaded,
@@ -850,7 +865,6 @@ document.getElementById('details').addEventListener('click', ev => {
 });
 function onListClick(ev) {
   const b = ev.target.closest('button[data-act]'); if (b) return decide(JSON.parse(b.dataset.act));
-  const rt = ev.target.closest('button[data-rv-tab]'); if (rt) return showReview(rt.dataset.rvTab, false);
   const so = ev.target.closest('button[data-sort]'); if (so) return showConcentration(so.dataset.sort);
   const cb = ev.target.closest('button[data-cen-by]'); if (cb) return showCentrality({ by: cb.dataset.cenBy });
   const ck = ev.target.closest('button[data-cen-kind]'); if (ck) return showCentrality({ kind: ck.dataset.cenKind });
