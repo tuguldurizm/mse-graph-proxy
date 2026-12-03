@@ -20,7 +20,7 @@ from . import csv_io
 from .normalize import IDENTITY_VERSION
 from .records import RECORDS_VERSION
 
-REGISTRY_HOST = "opendatalab.mn"
+REGISTRY_HOST = ("opendatalab.mn", "burtgel.gov.mn")      # the registry, either way it is read
 # A dataset row whose source starts with this was taken from a search-engine result that
 # quotes the page, not from the page itself (e.g. "search:https://www.opendatalab.mn/search/<reg>").
 # It never counts as the registry (or mse.mn) reporting the edge; only the import reading the page does.
@@ -112,7 +112,7 @@ def drop_retracted(g, ds) -> int:
     stale = []
     for r in rows:
         srcs = [x for x in r["sources"] if x]
-        if not srcs or not set(srcs) <= sources or _has(srcs, (REGISTRY_HOST,) + MSE_HOSTS):
+        if not srcs or not set(srcs) <= sources or _has(srcs, REGISTRY_HOST + MSE_HOSTS):
             continue
         listed = ((r["ticker"], r["key"]) in owns if r["rel"] == "OWNS"
                   else (r["ticker"], r["key"], r["post"]) in posts)

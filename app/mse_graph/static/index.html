@@ -459,7 +459,7 @@ async function open(key) {
 // a source's label (provenance.KINDS, with the host or file after a colon) in the UI's language
 const SRC_EN = [[mn('Хайлтын үр дүн (шалгаагүй)'), 'Search result (unverified)'], [mn('Гараар цуглуулсан'), 'Hand-collected'],
                 [mn('Жишээ (зохиомол)'), 'Example (fictional)'], [mn('Open Data Lab (файл)'), 'Open Data Lab (file)'], [mn('Бусад'), 'Other'],
-                [mn('Жилийн тайлан (шалгасан)'), 'Annual report (checked)']];
+                [mn('Жилийн тайлан (шалгасан)'), 'Annual report (checked)'], [mn('Улсын бүртгэл (УБЕГ)'), 'State register (GASR)']];
 const srcLabel = l => !EN_ON || !l ? l : SRC_EN.reduce((s, [mn, en]) => s.startsWith(mn) ? en + s.slice(mn.length) : s, l);
 function src(x) {
   const ps = x.provenance || [];
@@ -537,7 +537,7 @@ async function showDetails(d, seq = openSeq) {
   const val = x => x.value_mnt != null ? L` <span class="meta" title="эзэмшлийн хувь × зах зээлийн үнэлгээ">≈ ${fmtMNT(x.value_mnt)}</span>` : '';
   // unlisted companies (subsidiaries, registry holders) have internal '~...' tickers: show their name
   const co = x => x.ticker && !x.ticker.startsWith('~') ? x.ticker : dn(x);
-  const reg = o => o.percent == null && /^https?:\/\/(www\.)?opendatalab\.mn/.test(o.source || '') ? tr('<span class="meta">бүртгэл</span>') : '';
+  const reg = o => o.percent == null && /^https?:\/\/((www\.)?opendatalab\.mn|opendata\.burtgel\.gov\.mn)\//.test(o.source || '') ? tr('<span class="meta">бүртгэл</span>') : '';
   html += list(tr('Хувьцаа эзэмшигчид'), d.owners, o => `<span>${esc(dn(o))}${holdTag(o)}${o.share_class && o.share_class !== 'common' ? ` <span class="meta">${esc(o.share_class)}</span>` : ''}</span><span>${pct(o.percent)}${reg(o)}${val(o)}</span>${src(o)}`);
   const own = d.ownership;
   if (own && (own.nominee.holders || own.treasury.holders))
@@ -1379,7 +1379,7 @@ function download(name, blob) {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 const note = t => { const n = document.getElementById('shareNote'); n.textContent = t; setTimeout(() => n.textContent = '', 2500); };
-const SOURCES = 'mse.mn, Open Data Lab (opendatalab.mn)';
+const SOURCES = tr('mse.mn, Улсын бүртгэлийн ерөнхий газар (opendata.burtgel.gov.mn, CC BY 4.0), Open Data Lab (opendatalab.mn)');
 // a line saying what is shown, for the image and the GEXF file
 function caption() {
   const name = k => nodes.get(k)?.label?.replace('\n', ' ') || k;

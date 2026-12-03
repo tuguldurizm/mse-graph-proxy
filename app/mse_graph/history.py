@@ -56,6 +56,8 @@ def source_label(source: str | None) -> str:
         return "dataset"
     if "opendatalab" in s:
         return "opendatalab"
+    if "burtgel.gov.mn" in s:            # the state register's own open data (burtgel.py)
+        return "registry"
     if "mse.mn" in s:
         return "mse"
     if s.startswith("demo"):

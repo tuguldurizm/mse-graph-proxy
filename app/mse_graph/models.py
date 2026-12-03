@@ -50,6 +50,10 @@ class Shareholding:
     holding_type: str = ""
     share_class: str = ""            # "common" | "preferred" | another class, when the source says
     basis: str = ""                  # the percent is of "outstanding" or of "voting" shares
+    # The state register's ids for the holder (burtgel.py): a person's pseudonymous id
+    # (`pseudonymId`, stable across companies), an organisation's register number.
+    party_id: str = ""
+    holder_reg_no: str = ""
 
 
 @dataclass
@@ -61,6 +65,7 @@ class Position:
     since: str = ""
     until: str = ""
     source: str = ""
+    party_id: str = ""               # the state register's pseudonymous id of the person (burtgel.py)
 
 
 @dataclass
@@ -75,6 +80,7 @@ class BeneficialOwner:
     # entities in the ownership chain). Discovery follows it (discovery.py).
     owner_reg_no: str = ""
     org_type: str = ""               # as Shareholding.org_type
+    party_id: str = ""               # the state register's pseudonymous id of a person owner (burtgel.py)
 
 
 @dataclass
@@ -116,6 +122,11 @@ class CompanyFacts:
     # They replace the company's `activities` / `activity_codes` and give `sector_std`
     # (issue #38). Empty leaves them as they are.
     activities: str = ""
+    # The register's status of the company ("Хэвийн", "Татан буугдсан", "Улсын бүртгэлээс хасагдсан")
+    # and its dissolution date, when the source gives them (burtgel.py). Kept as `registry_status` /
+    # `dissolved` and as a dated "status" fact, so a liquidation shows as a change.
+    status: str = ""
+    dissolved: str = ""
 
 
 @dataclass

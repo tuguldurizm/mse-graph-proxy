@@ -27,6 +27,9 @@
     python -m mse_graph.cli odl-holders [--minutes M] [--quota auto|all|N] [--key KEY] [--dry-run]
                                                            search each holder's other companies (a 7th a day)
     python -m mse_graph.cli egress-check [--reg REG_NO]   fetch one registry page through each opendatalab.mn route
+    python -m mse_graph.cli registry-company <REG_NO> [--raw]   one company in the state register (burtgel.py)
+    python -m mse_graph.cli registry-source              which registry source the import reads now
+        (odl-enrich, odl-discover and odl-holders take --source burtgel|opendatalab|auto: REGISTRY_SOURCE)
     python -m mse_graph.cli cycles | cross-holdings | state
     python -m mse_graph.cli conflicts [--kind insider_owner|competitor|related_party]
     python -m mse_graph.cli flags    <TICKER>
@@ -252,6 +255,15 @@ def main(argv=None):
     p.add_argument("--shard", help=SHARD_HELP)
     p.add_argument("--out", default="data/opendatalab")
     p.add_argument("--load", action="store_true", help="also load into Neo4j")
+    p.add_argument("--source", choices=["auto", "burtgel", "opendatalab"], help="registry source: burtgel (the state register's own open data, opendata.burtgel.gov.mn), opendatalab, or auto: the state register when it answers (default REGISTRY_SOURCE or auto)")
+    p.add_argument("--lists-only", action="store_true",
+                   help="Open Data Lab: only officials, licences and tenders (what the state register lacks)")
+    p = sub.add_parser("registry-company",
+                       help="show one company's record in the state register (opendata.burtgel.gov.mn), as graph records")
+    p.add_argument("reg_no")
+    p.add_argument("--raw", action="store_true", help="print the register's answer as it came")
+    p = sub.add_parser("registry-source", help="which registry source the import would read now, and the state "
+                                               "register's numbers in the graph (people with ids, namesakes, nodes)")
     p = sub.add_parser("odl-import", help="import an Open Data Lab dataset file (CSV/XLSX/JSON)")
     p.add_argument("src", help="local path or URL")
     p.add_argument("--kind", default="auto", choices=["auto", "shareholders", "executives", "companies"])
@@ -269,6 +281,7 @@ def main(argv=None):
     p.add_argument("--seeds", help="seeds file (default DISCOVERY_SEEDS or data/discovery/seeds.csv)")
     p.add_argument("--dry-run", action="store_true", help="only list what would be read; fetch nothing")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--source", choices=["auto", "burtgel", "opendatalab"], help="registry source: burtgel (the state register's own open data, opendata.burtgel.gov.mn), opendatalab, or auto: the state register when it answers (default REGISTRY_SOURCE or auto)")
     p = sub.add_parser("odl-holders",
                        help="search the registry for the other companies each person and organisation in the "
                             "graph owns; what it finds becomes discovery leads (holder_search.py)")
@@ -280,6 +293,9 @@ def main(argv=None):
                                                   "repeatable; due or not")
     p.add_argument("--dry-run", action="store_true", help="only list who would be searched; fetch nothing")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--source", choices=["auto", "burtgel", "opendatalab"],
+                   help="burtgel: look up people with a state-register id (/person, 1 s a request); opendatalab: "
+                        "the name search (11 s); auto: the state register when it answers (default REGISTRY_SOURCE)")
     p = sub.add_parser("egress-check",
                        help="show how requests leave this server; fetch one Open Data Lab registry page "
                             "through each opendatalab.mn route (one request per route, 11 s apart; takes the "
@@ -436,13 +452,52 @@ def main(argv=None):
                                        if k not in ("info", "shareholders", "officers", "beneficial_owners")}})
         return
 
+    if args.cmd == "registry-company":
+        from . import burtgel
+        client = burtgel.Client(delay=0)
+        status, page, url = burtgel.fetch_entity(args.reg_no, client)
+        if page is None:
+            sys.exit(f"{status}: no record of {args.reg_no} in the state register ({url}; {client.last_error})")
+        if args.raw:
+            _print(page["data"])
+        else:
+            ds = burtgel.registry_dataset(page, page["info"]["reg_no"], url)
+            _print({"url": url, "info": page["info"], "facts": ds.facts[0].__dict__,
+                    "shareholders": [s.__dict__ for s in ds.shareholdings],
+                    "officers": [p.__dict__ for p in ds.positions],
+                    "beneficial_owners": [b.__dict__ for b in ds.beneficial_owners],
+                    "holdings": burtgel.holdings(page), "credit": burtgel.CREDIT})
+        return
+
+    if args.cmd == "registry-source":
+        from . import burtgel, holder_search
+        which, why = burtgel.choose()
+        out = {"source": which, "why": why}
+        try:
+            with _graph() as g:
+                grow, _ = holder_search.room_to_grow(g)
+                out.update(people_with_register_ids=g.registry_person_count(),
+                           namesakes_merged=g.registry_namesakes(limit=10), nodes=g.node_count(),
+                           node_limit=holder_search.node_limit(), room_to_grow=grow)
+        except Exception as exc:
+            out["graph"] = f"not reached ({type(exc).__name__}: {exc})"
+        _print(out)
+        return
+
     if args.cmd == "odl-enrich":
-        from . import opendatalab
+        from . import burtgel, opendatalab
+        source, why = burtgel.choose(args.source)
+        if args.lists_only:
+            source, why = "opendatalab", "--lists-only"
+        print(f"registry source: {source} ({why})")
+        state = source == "burtgel"
         # opendatalab.mn is never crawled in parallel (the hosted pipeline may be reading it), so
-        # the lease is taken even when nothing goes into the graph (--from without --load)
+        # the lease is taken even when nothing goes into the graph (--from without --load); the state
+        # register has a lease of its own
         g = _graph()
         use_graph = args.load or not args.src
-        lease = opendatalab.RegistryLease(g, "odl-enrich")
+        lease = opendatalab.RegistryLease(g, "odl-enrich",
+                                          name=opendatalab.BURTGEL_LEASE if state else opendatalab.REGISTRY_LEASE)
         if not lease.acquire():
             g.close()
             sys.exit(f"{lease.busy_message()}; try again later")
@@ -462,7 +517,9 @@ def main(argv=None):
                 companies = with_registry_tickers(companies, everything)
             print(f"{sum(1 for _, r in companies if opendatalab.is_register_no(r))} companies have a register "
                   "number the registry uses")
-            ds, report = opendatalab.enrich_companies(companies, limit=args.limit, progress=lease.keep)
+            ds, report = opendatalab.enrich_companies(companies, limit=args.limit, progress=lease.keep,
+                                                      source=burtgel if state else None,
+                                                      lists_only=args.lists_only)
             for e in report:
                 print(f"{e['ticker']:<8} {e['reg_no']:<9} {e['status']:<10} "
                       f"{e.get('shareholders', '')!s:>3} sh {e.get('officers', '')!s:>3} off "
@@ -472,8 +529,9 @@ def main(argv=None):
             if failed and not found:
                 # as the hosted pipeline does (pipeline.registry_step): keep the previous registry
                 # data, don't write or archive an empty run, and fail so the daily job reports it
-                sys.exit(f"Open Data Lab unreachable: {failed} registry pages failed and none was read; "
-                         f"nothing written or archived. Check the route: python -m mse_graph.cli egress-check")
+                sys.exit(f"{'The state register' if state else 'Open Data Lab'} unreachable: {failed} registry pages "
+                         "failed and none was read; nothing written or archived. Check the route: python -m "
+                         f"mse_graph.cli {'registry-source' if state else 'egress-check'}")
             if use_graph:
                 # numbers the registry doesn't know are left alone for a while (see odl-discover)
                 g.note_registry_checks([{"reg": e["reg_no"], "status": e["status"], "ticker": e["ticker"]}
@@ -481,9 +539,13 @@ def main(argv=None):
             ds.observed_at = ds.observed_at or date.today().isoformat()
             csv_io.write_dir(ds, args.out)
             print(f"wrote {args.out}: {ds.summary()}")
-            print(f"archived to {csv_io.archive(ds, part='opendatalab')}")
+            print(f"archived to {csv_io.archive(ds, part='burtgel' if state else 'opendatalab')}")
+            # what `load` of this directory does after loading it (burtgel.after_load), or nothing
+            burtgel.write_report(args.out, report if state else None)
             if args.load:
                 _print(g.load(ds))
+                if state:
+                    _print(burtgel.after_load(g, report))
         finally:
             lease.release()
             g.close()
@@ -541,7 +603,13 @@ def main(argv=None):
             elif not csv_io.is_demo(ds) and g.drop_demo_data():
                 print("removed the demo data before loading real data", file=sys.stderr)
             res = g.load(ds, observed_at=args.date)
-            from . import relations
+            from . import burtgel, relations
+            # a state-register import (odl-enrich --source burtgel): hand Open Data Lab's edges over,
+            # keep the companies' holdings as leads (burtgel.after_load)
+            after = burtgel.read_report(args.dir)
+            if after is not None:
+                print(f"state register: {json.dumps(burtgel.after_load(g, after, args.date), ensure_ascii=False)}",
+                      file=sys.stderr)
             relations.refresh(g)        # the stored possible family links the site reads (#32)
             if not args.notify:
                 _print(res)
@@ -1051,15 +1119,20 @@ def _discover_cmd(args):
         if budget <= 0:
             print("discovery is off (budget 0)")
             return
-        from .opendatalab import RegistryLease
-        lease = RegistryLease(g, "odl-discover")
+        from . import burtgel
+        from .opendatalab import BURTGEL_LEASE, REGISTRY_LEASE, RegistryLease
+        source, why = burtgel.choose(args.source)
+        print(f"registry source: {source} ({why})")
+        state = source == "burtgel"
+        lease = RegistryLease(g, "odl-discover", name=BURTGEL_LEASE if state else REGISTRY_LEASE)
         if not lease.acquire():
             # opendatalab.mn is never crawled in parallel; the next run picks up where this one would have
             print(f"discovery skipped: {lease.busy_message()}")
             return
         try:
             report, ds = discovery.discover(g, budget=budget, max_depth=max_depth, seeds_path=seeds_path,
-                                            retry_days=opts["retry_days"], progress=lease.keep)
+                                            retry_days=opts["retry_days"], progress=lease.keep,
+                                            source=burtgel if state else None)
         finally:
             lease.release()
         path = discovery.save(ds)
@@ -1092,8 +1165,15 @@ def _discover_cmd(args):
 
 
 def _holders_cmd(args):
-    from . import holder_search
+    from . import burtgel, holder_search
     from .opendatalab import RegistryLease
+
+    if not args.dry_run:
+        source, why = burtgel.choose(args.source)
+        if source == "burtgel":
+            print(f"registry source: {source} ({why}): people with a state-register id, looked up by it")
+            return _registry_holders_cmd(args)
+        print(f"registry source: {source} ({why})")
 
     opts = holder_search.settings_from_env()
     minutes = opts["minutes"] if args.minutes is None else args.minutes
@@ -1143,6 +1223,40 @@ def _holders_cmd(args):
         if report["unconfirmed"]:
             print(f"{report['unconfirmed']} searches at the end came back with no result and no real page followed "
                   "to confirm them: those holders stay due")
+        if report["stopped"]:
+            print(f"stopped: {report['stopped']}", file=sys.stderr)
+    sys.exit(1 if report["stopped"] and "time budget" not in report["stopped"] else 0)
+
+
+def _registry_holders_cmd(args):
+    """odl-holders on the state register (holder_search.search_registry)."""
+    from . import holder_search
+    from .opendatalab import BURTGEL_LEASE, RegistryLease
+
+    opts = holder_search.settings_from_env()
+    minutes = opts["minutes"] if args.minutes is None else args.minutes
+    with _graph() as g:
+        lease = RegistryLease(g, "odl-holders", name=BURTGEL_LEASE)
+        if not lease.acquire():
+            print(f"holder search skipped: {lease.busy_message()}")
+            return
+        try:
+            report = holder_search.search_registry(g, minutes=minutes, quota=args.quota or opts["quota"],
+                                                   every_days=args.every_days or opts["every_days"], keys=args.key)
+        finally:
+            lease.release()
+    if args.json:
+        _print(report)
+    else:
+        for f in report["found"]:
+            if f["new"]:
+                print(f"{f['name']}: {f['holdings']} holdings, {f['new']} new")
+        print(f"looked up {report['searched']} of {report['due']} people due ({report['total']} with a state-register "
+              f"id, quota {report['quota'] or 'none'}): {report['holdings']} holdings, {report['in_graph']} already in "
+              f"the graph, {report['new']} new; {report['requests']} requests; {report['left']} people still due")
+        print(f"added to the graph now: {len(report['added'])} companies"
+              + (f"; {report['waiting']} wait for the next run (HOLDER_ADD_MAX)" if report.get("waiting") else "")
+              + (f"; {report['full']}" if report.get("full") else ""))
         if report["stopped"]:
             print(f"stopped: {report['stopped']}", file=sys.stderr)
     sys.exit(1 if report["stopped"] and "time budget" not in report["stopped"] else 0)

@@ -134,6 +134,7 @@ from .normalize import ORG_TYPES, ORG_TYPES_VERSION, ROLES_VERSION, PersonName, 
     org_type_from_name, parse_activity, parse_date, person_name, post_key, role_std, sector_std_name, \
     share_class_value, split_activities, split_reg_numbers
 from .opendatalab import REGISTER_NO_RE
+from .provenance import REGISTRY_RE, is_registry_source
 
 log = logging.getLogger(__name__)
 
@@ -685,8 +686,8 @@ class Graph:
             MATCH (p)-[r:OWNS|HOLDS_POSITION|BENEFICIAL_OWNER]->(c:Company) WHERE elementId(p) = $id
             WITH c, collect(coalesce(r.sources, []) + [r.source]) AS srcs
             RETURN elementId(c) AS id,
-                   any(s IN reduce(a = [], x IN srcs | a + x) WHERE s CONTAINS $reg) AS registry
-            """, id=node, reg=REGISTRY_MARK)
+                   any(s IN reduce(a = [], x IN srcs | a + x) WHERE s =~ $reg) AS registry
+            """, id=node, reg=REGISTRY_RE)
         full = [r["id"] for r in rows if r["registry"]]
         if not full or len(full) == len(rows):
             return False
@@ -1777,7 +1778,7 @@ class Graph:
         """For each listed company with registry shareholder rows in the dataset: the keys
         of its current owners from other sources (mse.mn), the only ones of those rows to load."""
         tickers = sorted({h.company_ticker.upper() for h in ds.shareholdings
-                          if REGISTRY_MARK in (h.source or "")})
+                          if is_registry_source(h.source)})
         if not tickers:
             return {}
         rows = self.run(
@@ -1785,13 +1786,13 @@ class Graph:
             UNWIND $t AS t
             MATCH (c:Company {ticker: t}) WHERE coalesce(c.listed, true) AND NOT t STARTS WITH '~'
             OPTIONAL MATCH (e:Entity)-[o:OWNS {current: true}]->(c)
-            WHERE any(s IN coalesce(o.sources, [o.source]) WHERE NOT s CONTAINS $reg)
+            WHERE any(s IN coalesce(o.sources, [o.source]) WHERE NOT s =~ $reg)
             RETURN t, collect(e.key) AS keys
-            """, t=tickers, reg=REGISTRY_MARK)
+            """, t=tickers, reg=REGISTRY_RE)
         out = {r["t"]: set(r["keys"]) for r in rows}
         for h in ds.shareholdings:    # the same dataset's own mse.mn rows count too
             t = h.company_ticker.upper()
-            if t in out and REGISTRY_MARK not in (h.source or "") and not h.holder_ticker:
+            if t in out and not is_registry_source(h.source) and not h.holder_ticker:
                 out[t].add(entity_key(clean(h.holder_name), h.holder_type))
         return out
 
@@ -1805,9 +1806,9 @@ class Graph:
             """
             MATCH (e:Entity)-[o:OWNS]->(c:Company)
             WHERE coalesce(c.listed, true) AND NOT c.ticker STARTS WITH '~'
-              AND all(s IN coalesce(o.sources, [o.source]) WHERE s CONTAINS $reg)
+              AND all(s IN coalesce(o.sources, [o.source]) WHERE s =~ $reg)
             RETURN elementId(o) AS id, e.key AS key, c.ticker AS ticker, coalesce(o.records, []) AS records
-            """, reg=REGISTRY_MARK)
+            """, reg=REGISTRY_RE)
         by_company: dict[str, int] = {}
         for r in edges:
             by_company[r["ticker"]] = by_company.get(r["ticker"], 0) + 1
@@ -1831,6 +1832,10 @@ class Graph:
     def _load_shareholdings(self, ds: Dataset, when: str, run: str, people: PeopleResolver) -> dict:
         alias_map = {row["a"]: row["key"] for row in self.run(
             "MATCH (c:Company) UNWIND c.aliases AS a RETURN a, c.key AS key")}
+        # a holder the state register names by its register number (burtgel.py) is that company
+        reg_map = {row["reg"]: row["key"] for row in self.run(
+            "MATCH (c:Company) WHERE c.register_no =~ $re RETURN c.register_no AS reg, c.key AS key",
+            re=REGISTER_NO_RE)} if any(h.holder_reg_no for h in ds.shareholdings) else {}
         tkeys = self.company_keys()
         snaps = {t.upper(): p for t, p in ds.snapshots.get("shareholdings", {}).items()}
         fresh = self._new_sources("OWNS", snaps)
@@ -1861,6 +1866,8 @@ class Graph:
                 key, label, method = ov.target, ov.label, "manual_override"
             elif holder:
                 key, label, method = tkeys.get(holder) or company_key(holder), "Company", "holder_ticker"
+            elif h.holder_reg_no and h.holder_reg_no in reg_map:
+                key, label, method = reg_map[h.holder_reg_no], "Company", "register_no"
             elif key in alias_map or entity_key(name) in alias_map:
                 key, label, method = alias_map.get(key) or alias_map[entity_key(name)], "Company", "alias"
             else:
@@ -1869,7 +1876,7 @@ class Graph:
                 method = "exact_key"
                 if label == "Person":
                     key, method = people.resolve(name, h.company_ticker, h.source, "shareholder")
-            if ticker in mse_owners and REGISTRY_MARK in (h.source or "") and key not in mse_owners[ticker]:
+            if ticker in mse_owners and is_registry_source(h.source) and key not in mse_owners[ticker]:
                 continue  # a listed company's registry list: only its mse.mn owners count (below)
             recs.append(rec.record_row("shareholder", h, ticker, key, method, ov))
             prefix = snaps.get(ticker)
@@ -1885,6 +1892,8 @@ class Graph:
                 # rows from a complete snapshot of the company define its current owners
                 "in_snapshot": prefix is not None and _under(h.source, prefix),
                 "in_holdings": in_holdings,
+                "party_id": h.party_id if label == "Person" else "",
+                "reg": h.holder_reg_no if label == "Organization" and h.holder_reg_no else None,
             }
             # what a source reports the first time it covers a company is not a change
             row["baseline"] = ((row["in_snapshot"] and ticker in fresh)
@@ -1913,6 +1922,12 @@ class Graph:
                 rows=[h for h in holdings if h["label"] == label],
             )
         self._set_org_types(holdings)
+        # an organisation the register names by its number: once a company has that number,
+        # consolidate_companies merges the two (as for beneficial owners)
+        self.run("""UNWIND $rows AS r MATCH (o:Organization {key: r.key}) WHERE NOT o:Company
+                    SET o.register_no = coalesce(o.register_no, r.reg)""",
+                 rows=[h for h in holdings if h["reg"]])
+        self._note_registry_ids(holdings)
         res = self.run(
             """
             UNWIND $rows AS r
@@ -2061,6 +2076,7 @@ class Graph:
                 "source": p.source,
                 "authoritative": ticker in snaps and _under(p.source, snaps[ticker]) and not ds.supplementary,
                 "baseline": ticker in fresh,
+                "party_id": p.party_id,
             }
             if r["key"]:
                 # one row per seat and source; other spellings of the seat go into `titles`
@@ -2134,6 +2150,8 @@ class Graph:
             rows=ended, when=when, run=run,
         )
 
+        self._note_registry_ids(list(rows.values()))
+
         # People missing from a company's complete snapshot have left.
         seen: dict[str, list[str]] = {}
         for r in active:
@@ -2196,6 +2214,7 @@ class Graph:
             rows[(ticker, key)] = {"ticker": ticker, "key": key, "name": name, "reg": reg or None,
                                    "label": label, "org_type": _org_type(b.org_type), "since": _opt(parse_date(b.since)), "source": b.source,
                                    "baseline": ticker in fresh,
+                                   "party_id": b.party_id if label == "Person" else "",
                                    "records": self._union(prev["records"] if prev else [], [b._rid])}
         rows = list(rows.values())
         for label in ("Person", "Organization"):
@@ -2214,6 +2233,7 @@ class Graph:
                     SET o.register_no = coalesce(o.register_no, r.reg)""",
                  rows=[r for r in rows if r["label"] == "Organization" and r["reg"]])
         self._set_org_types(rows)
+        self._note_registry_ids(rows)
         opened = self.run(
             """
             UNWIND $rows AS r
@@ -2254,6 +2274,92 @@ class Graph:
         self._write_records(recs, when)
         return {"beneficial_owners_opened": opened, "beneficial_owners_closed": closed}
 
+    def _note_registry_ids(self, rows: list[dict]) -> None:
+        """Keep the state register's pseudonymous ids of people (`registry_ids`, burtgel.py) on
+        their nodes, once the load has created them: rows {"key", "party_id"}. A person with more
+        than one is two or more people the register tells apart that the graph has merged (the
+        same full name): see `registry_namesakes`."""
+        pairs = sorted({(r["key"], r["party_id"]) for r in rows if r.get("party_id") and r.get("key")})
+        if pairs:
+            self.run(
+                """
+                UNWIND $rows AS r
+                MATCH (p:Person {key: r.key})
+                WITH p, collect(DISTINCT r.id) AS ids
+                SET p.registry_ids = coalesce(p.registry_ids, []) + [x IN ids WHERE NOT x IN coalesce(p.registry_ids, [])]
+                """, rows=[{"key": k, "id": i} for k, i in pairs])
+
+    def registry_namesakes(self, limit: int = 20) -> dict:
+        """People the state register gives more than one id: namesakes merged into one node by
+        their full name. {"count", "examples": [{"key", "name", "ids"}]}."""
+        rows = self.run(
+            """
+            MATCH (p:Person) WHERE size(coalesce(p.registry_ids, [])) > 1
+            RETURN p.key AS key, p.name AS name, size(p.registry_ids) AS ids ORDER BY ids DESC, key
+            """)
+        return {"count": len(rows), "examples": rows[:limit]}
+
+    def registry_handover(self, rows: list[dict], when: str | None = None) -> dict:
+        """Hand a company's registry edges over from Open Data Lab's page to the state register
+        (burtgel.py), after the register's record of the company has been loaded: rows
+        {"ticker", "reg", "url", "kinds"?} (url: the register's page of the company; kinds: the edge types
+        the record listed anything of, e.g. ["OWNS", "HOLDS_POSITION"]; None: all).
+
+        One register, one voice: of the company's current edges an Open Data Lab page of `reg`
+        still owns (`source`), the ones the register's record also reported (its url is in
+        `sources`) now belong to the register, so its next reads keep or close them; the others
+        it no longer shows are closed quietly: `until` and `handover: true`, but no `closed_at` /
+        `closed_run`, so the switch of source is not a change in the news feed. Edges other
+        sources own (mse.mn, datasets) are left alone. Idempotent. Returns the counts."""
+        if not rows:
+            return {"handed_over": 0, "closed": 0}
+        when = when or _today()
+        res = self.run(
+            """
+            UNWIND $rows AS r
+            MATCH (c:Company {ticker: r.ticker})
+            MATCH (e:Entity)-[x:OWNS|HOLDS_POSITION|BENEFICIAL_OWNER {current: true}]->(c)
+            WHERE x.source =~ ('(?s)https?://([a-z]+[.])?opendatalab[.]mn/search/' + r.reg + '(/.*)?')
+            WITH r, x, r.url IN coalesce(x.sources, []) AS confirmed
+            // a kind of edge the record listed nothing of is "no information", as in a snapshot:
+            // those stay as they are (Open Data Lab's) instead of being closed
+            WHERE confirmed OR r.kinds IS NULL OR type(x) IN r.kinds
+            SET x.source = CASE WHEN confirmed THEN r.url ELSE x.source END,
+                x.handed_over_at = CASE WHEN confirmed THEN $when ELSE x.handed_over_at END,
+                x.current = CASE WHEN confirmed THEN true ELSE false END,
+                x.until = CASE WHEN confirmed THEN x.until ELSE $when END,
+                x.handover = CASE WHEN confirmed THEN x.handover ELSE true END
+            RETURN count(CASE WHEN confirmed THEN 1 END) AS handed_over, count(CASE WHEN NOT confirmed THEN 1 END) AS closed
+            """, rows=[{"ticker": r["ticker"].upper(), "reg": re.sub(r"\D", "", r["reg"]), "url": r["url"],
+                        "kinds": r.get("kinds")} for r in rows if r.get("reg")], when=when)
+        return res[0] if res else {"handed_over": 0, "closed": 0}
+
+    def registry_person_targets(self, every_days: int = 7, limit: int | None = None,
+                                keys: list[str] | None = None) -> list[dict]:
+        """People with an id in the state register (`registry_ids`) whose holdings are due a
+        look-up (burtgel holder search, holder_search.search_registry): {"key", "name", "ids",
+        "depth", "searched_at"}, in holder_targets' order (never searched, closest, longest ago)."""
+        return self.run(
+            """
+            MATCH (e:Person)
+            WHERE size(coalesce(e.registry_ids, [])) > 0 AND ($keys IS NULL OR e.key IN $keys)
+              AND ($keys IS NOT NULL OR e.holdings_searched_at IS NULL OR e.holdings_searched_at <= $due)
+            OPTIONAL MATCH (e)-[r:OWNS|HOLDS_POSITION|BENEFICIAL_OWNER]->(c:Company)
+            WHERE coalesce(r.current, true)
+            WITH e, min(coalesce(c.discovery_depth, 0)) AS depth
+            RETURN e.key AS key, e.name AS name, e.registry_ids AS ids, coalesce(depth, 0) AS depth,
+                   e.holdings_searched_at AS searched_at
+            ORDER BY searched_at IS NOT NULL, depth, searched_at, key
+            """ + (" LIMIT $limit" if limit else ""),
+            due=_days_ago(every_days), keys=keys, limit=limit)
+
+    def registry_person_count(self) -> int:
+        return self.run("MATCH (e:Person) WHERE size(coalesce(e.registry_ids, [])) > 0 RETURN count(e) AS n")[0]["n"]
+
+    def node_count(self) -> int:
+        """Nodes in the database (Aura Free holds at most 200,000: see GRAPH_NODE_LIMIT)."""
+        return self.run("MATCH (n) RETURN count(n) AS n")[0]["n"]
+
     def _load_facts(self, ds: Dataset):
         """Registry facts: fill empty company properties only."""
         rows = []
@@ -2280,7 +2386,11 @@ class Graph:
                 c.registry_updated = CASE WHEN r.registry_updated <> '' THEN r.registry_updated
                                           ELSE c.registry_updated END,
                 c.registry_url = CASE WHEN r.registry_url <> '' THEN r.registry_url ELSE c.registry_url END,
-                c.register_no = CASE WHEN r.register_no <> '' THEN r.register_no ELSE c.register_no END
+                c.register_no = CASE WHEN r.register_no <> '' THEN r.register_no ELSE c.register_no END,
+                // the state register's status of the company (burtgel.py): its latest word wins
+                c.registry_status = CASE WHEN r.status <> '' THEN r.status ELSE c.registry_status END,
+                c.dissolved = CASE WHEN r.status <> '' THEN CASE WHEN r.dissolved <> '' THEN r.dissolved END
+                                   ELSE c.dissolved END
             // the registry's activities replace the ones it gave before (issue #38)
             FOREACH (_ IN CASE WHEN size(r.activity_codes) > 0 THEN [1] ELSE [] END |
                 SET c.activities = r.activities, c.activity_codes = r.activity_codes, c.activity_main = r.activity_main,
@@ -2309,7 +2419,8 @@ class Graph:
             src = fact_source(f.registry_url) or REGISTRY_MARK
             codes = [c for c in (parse_activity(a)[0] for a in split_activities(f.activities)) if c]
             for name, value in (("name", f.registry_name), ("address", f.address),
-                                ("legal_form", f.legal_form), ("activity_codes", "; ".join(codes))):
+                                ("legal_form", f.legal_form), ("activity_codes", "; ".join(codes)),
+                                ("status", getattr(f, "status", ""))):
                 add(f.ticker.upper(), name, value, src)
         for r in companies:
             if r["merge_only"]:
@@ -2594,10 +2705,11 @@ class Graph:
                 UNWIND $rows AS r
                 MERGE (h:HoldingLead {record: r.record})
                 SET h.model = r.model, h.company = r.company, h.company_key = r.company_key,
+                    h.source = coalesce(r.source, h.source),
                     h.reg = coalesce(r.reg, h.reg), h.ticker = r.ticker, h.holder_key = r.holder_key,
                     h.holder_name = r.holder_name, h.role = r.role, h.since = r.since, h.depth = r.depth,
                     h.status = r.status, h.found_at = coalesce(h.found_at, $today), h.checked_at = $today
-                """, rows=rows, today=_today())
+                """, rows=[{"source": None, **r} for r in rows], today=_today())
 
     def holding_leads(self, retry_days: int = 30, max_depth: int | None = None) -> list[dict]:
         """Register numbers that holder searches found and the graph has no company for:
@@ -2628,7 +2740,7 @@ class Graph:
             OPTIONAL MATCH (e:Entity {key: h.holder_key})
             WITH h, e ORDER BY h.reg, h.depth, h.record
             RETURN h.reg AS reg, collect({
-                record: h.record, model: h.model, company: h.company, holder_key: h.holder_key,
+                record: h.record, model: h.model, source: h.source, company: h.company, holder_key: h.holder_key,
                 holder_name: h.holder_name, since: h.since, depth: h.depth,
                 label: CASE WHEN e IS NULL THEN null WHEN e:Company THEN 'Company'
                             WHEN e:Person THEN 'Person' ELSE 'Organization' END,
@@ -3119,11 +3231,11 @@ def _fact_norm(name: str, value: str) -> str:
 
 def fact_source(url: str | None) -> str:
     """The source family of a company fact: "mse.mn" (mse.mn, open.mse.mn),
-    "opendatalab.mn", another host, or "" for no URL."""
+    "opendatalab.mn", "burtgel.gov.mn" (the state register, burtgel.py), another host, or "" for no URL."""
     from urllib.parse import urlparse
 
     host = (urlparse(url or "").hostname or "").lower()
-    for family in ("mse.mn", REGISTRY_MARK):
+    for family in ("mse.mn", REGISTRY_MARK, "burtgel.gov.mn"):
         if host == family or host.endswith("." + family):
             return family
     return host.removeprefix("www.")
