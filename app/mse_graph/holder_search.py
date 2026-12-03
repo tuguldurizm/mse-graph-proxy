@@ -379,7 +379,79 @@ def search(g, fetcher=None, minutes: float = DEFAULT_MINUTES, quota="auto", ever
     # what this run and earlier ones found goes into the graph now; discovery fills it in
     put = add_companies(g)
     report["added"], report["skipped"] = put["added"], put["skipped"]
+    report["waiting"], report["full"] = put["waiting"], put["full"]
     report["left"] = len(g.holder_targets(every_days)) if not keys else 0
+    return report
+
+
+def search_registry(g, client=None, minutes: float = DEFAULT_MINUTES, quota="auto", every_days: int = EVERY_DAYS,
+                    keys: list[str] | None = None, max_failures: int = opendatalab.MAX_CONSECUTIVE_FAILURES,
+                    clock=time.monotonic) -> dict:
+    """The holder search for people the state register has given an id (`registry_ids`, burtgel.py):
+    one request per id (`/api/v1/person`) lists every company the person holds now, so no name
+    search, no record pages and no namesakes. What it finds is kept as (:HoldingLead) nodes like
+    `search`'s finds, and the companies the graph doesn't have go in at the end (add_companies).
+    Organisations need no search: reading a company's record gives its holdings (burtgel.after_load).
+
+    Report as `search`'s: `searched`, `holdings`, `in_graph`, `new`, `requests`, `failed`, `left`,
+    `stopped`, `found` per person, `added` / `skipped` / `waiting` / `full` (add_companies)."""
+    from . import burtgel
+
+    client = client or burtgel.Client()
+    total = g.registry_person_count()
+    limit = quota_for(total, quota, every_days) if not keys else None
+    targets = g.registry_person_targets(every_days, limit=limit, keys=keys)
+    regs = {v["reg"]: t for t, v in g.company_registers().items() if v["reg"]}
+    deadline = clock() + minutes * 60 if minutes else None
+    report = {"total": total, "quota": limit, "due": len(targets), "searched": 0, "holdings": 0, "in_graph": 0,
+              "new": 0, "unresolved": 0, "empty": 0, "requests": 0, "failed": [], "found": [], "stopped": ""}
+    failures = 0
+    for t in targets:
+        if report["stopped"]:
+            break
+        if deadline is not None and clock() >= deadline:
+            report["stopped"] = f"time budget of {minutes:g} minutes used"
+            break
+        leads, failed = [], False
+        for pid in t["ids"] or []:
+            status, page, url = burtgel.fetch_person(pid, client)
+            report["requests"] += 1
+            if status == "fetch failed":
+                failed = True
+                failures += 1
+                report["failed"].append({"key": t["key"], "error": client.last_error})
+                if failures >= max_failures:
+                    report["stopped"] = (f"{failures} {burtgel.HOST} requests in a row failed "
+                                         f"(last: {client.last_error})")
+                break
+            failures = 0
+            if page is None:
+                continue
+            for h in burtgel.holdings(page):
+                ticker = regs.get(h["reg"])
+                leads.append({"record": h["record"], "model": "burtgel", "company": h["name"], "company_key": "",
+                              "reg": h["reg"], "ticker": ticker, "holder_key": t["key"], "holder_name": t["name"],
+                              "role": h["role"], "since": h["since"], "depth": int(t["depth"] or 0) + 1,
+                              "status": "in graph" if ticker else "new", "source": url})
+        if failed:
+            continue
+        by_reg = {x["reg"]: x for x in leads}
+        new = sum(1 for x in by_reg.values() if x["status"] == "new")
+        g.save_holding_leads(list(by_reg.values()))
+        g.note_holder_searched([{"key": t["key"], "found": len(by_reg), "new": new}])
+        report["searched"] += 1
+        report["holdings"] += len(by_reg)
+        report["in_graph"] += len(by_reg) - new
+        report["new"] += new
+        report["empty"] += not by_reg
+        report["found"].append({"key": t["key"], "name": t["name"], "holdings": len(by_reg), "new": new,
+                                "companies": [f"{x['company']} ({x['reg']}, {x['status']})" for x in by_reg.values()]})
+        log.info("HOLDERS [%d/%d] %s: %d holdings, %d new (state register)", report["searched"], len(targets),
+                 t["name"], len(by_reg), new)
+    put = add_companies(g)
+    report["added"], report["skipped"] = put["added"], put["skipped"]
+    report["waiting"], report["full"] = put["waiting"], put["full"]
+    report["left"] = len(g.registry_person_targets(every_days)) if not keys else 0
     return report
 
 
@@ -393,7 +465,7 @@ def _stake(h: dict, ticker: str) -> Shareholding | None:
     # no as_of: a dated stake would outrank the registry page's own (older) date, and that
     # page is what keeps the stake up to date once discovery reads it
     sh = Shareholding(company_ticker=ticker, holder_name=name,
-                      source=record_url(h["record"], h.get("model") or "CFounder"))
+                      source=h.get("source") or record_url(h["record"], h.get("model") or "CFounder"))
     key = h.get("key") or h["holder_key"]          # the holder node's key now
     if h["label"] == "Company":
         sh.holder_ticker = h["ticker"]
@@ -408,7 +480,33 @@ def _stake(h: dict, ticker: str) -> Shareholding | None:
     return sh
 
 
-def add_companies(g, today: str | None = None) -> dict:
+# Companies one run may add (closest first), and the node count at which the graph stops growing:
+# Neo4j Aura Free holds 200,000 nodes, and each company brings ~50 (people, records, facts).
+ADD_MAX = 200
+NODE_LIMIT = 180_000
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = (os.getenv(name) or "").strip()
+    return int(raw) if raw else default
+
+
+def node_limit() -> int:
+    """GRAPH_NODE_LIMIT (180,000; 0 = no limit), read at each call."""
+    return _env_int("GRAPH_NODE_LIMIT", NODE_LIMIT)
+
+
+def room_to_grow(g, limit: int | None = None) -> tuple[bool, int]:
+    """(whether the graph may still grow, its node count): GRAPH_NODE_LIMIT (180,000) keeps a
+    margin below Aura Free's 200,000 nodes. 0 turns the check off."""
+    limit = node_limit() if limit is None else limit
+    if not limit:
+        return True, 0
+    n = g.node_count()
+    return n < limit, n
+
+
+def add_companies(g, today: str | None = None, max_add: int | None = None) -> dict:
     """Put the companies holder searches found into the graph right away, instead of
     waiting for discovery to read their registry pages.
 
@@ -425,14 +523,25 @@ def add_companies(g, today: str | None = None) -> dict:
     has (discovery decides whether it is the same one), and a company none of whose holders
     can be linked any more. No opendatalab.mn request is made.
 
-    Returns {"added": [{"ticker", "name", "reg", "holders"}], "skipped": [{"reg", "name", "why"}]}."""
+    At most `max_add` (HOLDER_ADD_MAX, 200) companies a run, the closest first, and none once the
+    graph has GRAPH_NODE_LIMIT nodes (room_to_grow): the rest wait for the next run.
+
+    Returns {"added": [{"ticker", "name", "reg", "holders"}], "skipped": [{"reg", "name", "why"}],
+    "waiting", "full"}."""
     from .discovery import _keys
     from .graph import new_run_id
 
+    max_add = _env_int("HOLDER_ADD_MAX", ADD_MAX) if max_add is None else max_add
+    out: dict = {"added": [], "skipped": [], "waiting": 0, "full": ""}
+    grow, nodes = room_to_grow(g)
+    if not grow:
+        out["full"] = f"the graph has {nodes} nodes (GRAPH_NODE_LIMIT {node_limit()}): no companies added"
+        log.warning("HOLDERS %s", out["full"])
+        return out
     lookup = g.company_lookup()
     ds, marks = Dataset(), []
-    out: dict = {"added": [], "skipped": []}
     rows = g.holding_lead_companies()
+    rows.sort(key=lambda r: (min(int(h["depth"] or 1) for h in r["holders"]), -len(r["holders"]), r["reg"]))
     # a holder searched under a key it no longer has: a listed company that got its register
     # number since (company:<ticker> -> company:<reg no>), an organisation merged into a company
     moved = g.current_entities([h["holder_key"] for r in rows for h in r["holders"] if not h["label"]])
@@ -443,6 +552,9 @@ def add_companies(g, today: str | None = None) -> dict:
     for row in rows:
         reg, holders = row["reg"], row["holders"]
         ticker = "~" + reg
+        if len(out["added"]) >= max_add:
+            out["waiting"] += 1
+            continue
         names = [clean(h["company"] or "") for h in holders if clean(h["company"] or "")]
         name = max(names, key=names.count) if names else reg
         if "reg:" + reg in lookup or any(k in lookup for k in _keys(name)):
@@ -457,8 +569,10 @@ def add_companies(g, today: str | None = None) -> dict:
         if not stakes:
             out["skipped"].append({"reg": reg, "name": name, "why": "no holder to link"})
             continue
+        from . import burtgel
+        state = any(h.get("model") == "burtgel" for h in holders)
         ds.companies.append(Company(ticker=ticker, name=name, reg_no=reg, listed=False,
-                                    url=opendatalab.registry_url(reg)))
+                                    url=burtgel.entity_url(reg) if state else opendatalab.registry_url(reg)))
         ds.shareholdings.extend(stakes)
         depth = min(int(h["depth"] or 1) for h in holders)
         via = [s.holder_name for s in stakes][:5]
@@ -487,6 +601,10 @@ def summary(report: dict, names: int = 15) -> dict:
                                   "self", "empty", "unconfirmed", "requests", "left") if k in report}
     if "added" in report:
         out["added_to_graph"] = len(report["added"])
+    if report.get("waiting"):
+        out["waiting_to_be_added"] = report["waiting"]
+    if report.get("full"):
+        out["full"] = report["full"]
     if report.get("failed"):
         out["failed"] = len(report["failed"])
     top = sorted(report.get("found", []), key=lambda f: -f["new"])[:names]

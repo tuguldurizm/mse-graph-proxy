@@ -116,7 +116,7 @@ const roleRank = p => { const i = ROLE_ORDER.indexOf(p.role_std); return i < 0 ?
 
 // where a row comes from (issue #10): each source linked, the owning one first
 const SRC_EN = [[mn('Хайлтын үр дүн (шалгаагүй)'), 'Search result (unverified)'], [mn('Гараар цуглуулсан'), 'Hand-collected'],
-                [mn('Жишээ (зохиомол)'), 'Example (fictional)'], [mn('Open Data Lab (файл)'), 'Open Data Lab (file)'], [mn('Бусад'), 'Other']];
+                [mn('Жишээ (зохиомол)'), 'Example (fictional)'], [mn('Open Data Lab (файл)'), 'Open Data Lab (file)'], [mn('Бусад'), 'Other'], [mn('Улсын бүртгэл (УБЕГ)'), 'State register (GASR)']];
 const srcLabel = l => !EN_ON || !l ? l : SRC_EN.reduce((s, [m, en]) => s.startsWith(m) ? en + s.slice(m.length) : s, l);
 const srcOne = p => {
   const t = esc(srcLabel(p.label)), cls = p.kind === 'search' ? ' class="unv"' : '';
@@ -372,7 +372,7 @@ function render(d) {
   // sources and notes
   const cov = d.coverage;
   h += section(tr('Эх сурвалж'), `<ul class="plain">${d.sources.map(s => `<li>${srcOne(s)} <span class="meta">${L`${s.rows} мөр`}</span></li>`).join('')}</ul>` +
-    L`<p class="note">Өгөгдөл: Монголын хөрөнгийн бирж (mse.mn), Open Data Lab-ийн хуулийн этгээдийн бүртгэлийн толь (opendatalab.mn), гараар цуглуулсан мэдээлэл. Мөр бүрийн эх сурвалж хүснэгтэд бий.</p>` +
+    L`<p class="note">Өгөгдөл: Монголын хөрөнгийн бирж (mse.mn), Улсын бүртгэлийн ерөнхий газрын нээлттэй өгөгдөл (opendata.burtgel.gov.mn, CC BY 4.0), Open Data Lab-ийн хуулийн этгээдийн бүртгэлийн толь (opendatalab.mn), гараар цуглуулсан мэдээлэл. Мөр бүрийн эх сурвалж хүснэгтэд бий.</p>` +
     (cov && cov.parts ? L`<p class="note">Графын хамрах хүрээ: ${cov.parts.map(p => `${esc(EN_ON ? p.basis || p.label : p.label)} ${p.companies}/${p.of}`).join('; ')}.</p>` : ''));
 
   h += L`<footer>MSE холбоосын граф · ${esc(d.generated_at.slice(0, 10))} · ${esc(location.origin + location.pathname)}</footer>`;

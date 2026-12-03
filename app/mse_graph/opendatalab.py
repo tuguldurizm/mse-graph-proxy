@@ -422,8 +422,14 @@ def registry_activities(page: dict) -> list[str]:
     return out
 
 
-def registry_dataset(page: dict, ticker: str, url: str) -> Dataset:
-    """Turn a parsed registry page into graph records for company `ticker`."""
+def registry_dataset(page: dict, ticker: str, url: str, lists_only: bool = False) -> Dataset:
+    """Turn a parsed registry page into graph records for company `ticker`.
+
+    `lists_only`: only what no other source has, the officials, licences and tenders (issue #9),
+    for when the state register itself (burtgel.py) gives the owners, officers and facts."""
+    if lists_only:
+        from .officials import registry_lists
+        return Dataset(registry_lists=[registry_lists(page, ticker, url)], supplementary=True)
     info = page.get("info", {})
     own_reg = re.sub(r"\D", "", info.get("reg_no", ""))
     ds = Dataset(facts=[CompanyFacts(
@@ -552,6 +558,7 @@ def fetch_entity(reg_no: str, fetcher) -> tuple[str, dict | None, str]:
 
 
 REGISTRY_LEASE = "registry"
+BURTGEL_LEASE = "registry-burtgel"     # the state register (burtgel.py): read by one run at a time too
 REGISTRY_LEASE_MINUTES = 30       # renewed while pages are read, so it lapses only if a run dies
 
 
@@ -573,21 +580,24 @@ class RegistryLease:
     If a renewal finds the lease taken by another run (this one stalled past its expiry),
     `keep()` raises LeaseLost, so the two never go on reading together."""
 
-    def __init__(self, g, what: str, minutes: float = REGISTRY_LEASE_MINUTES, renew_every: float = 300):
+    def __init__(self, g, what: str, minutes: float = REGISTRY_LEASE_MINUTES, renew_every: float = 300,
+                 name: str = REGISTRY_LEASE):
+        # `name`: "registry" for opendatalab.mn, BURTGEL_LEASE for the state register (burtgel.py)
         self.g, self.owner, self.minutes, self.renew_every = g, lease_owner(what), minutes, renew_every
+        self.name = name
         self.holder: dict = {}
         self._renewed = float("-inf")
 
     def acquire(self) -> bool:
         import time
-        self.holder = self.g.claim(REGISTRY_LEASE, self.owner, self.minutes)
+        self.holder = self.g.claim(self.name, self.owner, self.minutes)
         self._renewed = time.monotonic()
         return bool(self.holder.get("ok"))
 
     def keep(self) -> None:
         import time
         if time.monotonic() - self._renewed >= self.renew_every:
-            renewed = self.g.claim(REGISTRY_LEASE, self.owner, self.minutes)
+            renewed = self.g.claim(self.name, self.owner, self.minutes)
             if not renewed.get("ok"):
                 self.holder = renewed
                 raise LeaseLost(f"the registry lease expired and {renewed.get('owner')} took it "
@@ -595,7 +605,7 @@ class RegistryLease:
             self._renewed = time.monotonic()
 
     def release(self) -> None:
-        self.g.release(REGISTRY_LEASE, self.owner)
+        self.g.release(self.name, self.owner)
 
     def busy_message(self) -> str:
         return (f"another run is reading the registry now ({self.holder.get('owner')}, "
@@ -610,7 +620,7 @@ MAX_CONSECUTIVE_FAILURES = 5
 
 def enrich_companies(companies: list[tuple[str, str]], fetcher=None, limit: int | None = None,
                      max_failures: int = MAX_CONSECUTIVE_FAILURES, progress=None,
-                     retry_failed: bool = True) -> tuple[Dataset, list[dict]]:
+                     retry_failed: bool = True, source=None, lists_only: bool = False) -> tuple[Dataset, list[dict]]:
     """Fetch the registry page of each (ticker, reg_no) and collect its records.
 
     Returns the combined Dataset and a per-company report whose status is "ok",
@@ -621,24 +631,35 @@ def enrich_companies(companies: list[tuple[str, str]], fetcher=None, limit: int 
     numbers) are left out: the registry has no page for them. `progress()`, if
     given, is called after each page (e.g. RegistryLease.keep). With `retry_failed`, the
     pages that failed are tried once more at the end, unless the run gave up on an outage.
+
+    `source` is the module that reads the registry: this one (Open Data Lab's pages, the
+    default) or burtgel (the state register's own open data; `fetcher` is then a burtgel.Client).
+    `lists_only` (Open Data Lab only) keeps just the officials, licences and tenders.
     """
-    fetcher = fetcher or _fetcher()
+    import sys
+
+    src = source or sys.modules[__name__]
+    fetcher = fetcher or (src.Client() if src is not sys.modules[__name__] else _fetcher())
+    to_dataset = ((lambda page, t, u: registry_dataset(page, t, u, lists_only=True)) if lists_only
+                  else src.registry_dataset)
+    url_of = getattr(src, "entity_url", registry_url)
+    tag = "BURTGEL" if src is not sys.modules[__name__] else "ODL"
     out, report = Dataset(), []
     todo = [(t, re.sub(r"\D", "", r or "")) for t, r in companies]
     unusable = [t for t, r in todo if r and not is_register_no(r)]
     if unusable:
-        log.info("ODL: %d companies have no register number, only a state registration number the registry "
-                 "doesn't use (discovery can find theirs): %s", len(unusable), " ".join(unusable[:20]))
+        log.info("%s: %d companies have no register number, only a state registration number the registry "
+                 "doesn't use (discovery can find theirs): %s", tag, len(unusable), " ".join(unusable[:20]))
     todo = [(t, r) for t, r in todo if is_register_no(r)]
     todo = todo[:limit] if limit else todo
     failures = 0
     for i, (ticker, reg) in enumerate(todo):
-        entry = {"ticker": ticker, "reg_no": reg, "url": registry_url(reg)}
+        entry = {"ticker": ticker, "reg_no": reg, "url": url_of(reg)}
         report.append(entry)
         if failures >= max_failures:
             entry["status"] = "skipped"
             continue
-        status, page, url = fetch_entity(reg, fetcher)
+        status, page, url = src.fetch_entity(reg, fetcher)
         if progress:
             progress()
         entry["status"] = status
@@ -647,28 +668,30 @@ def enrich_companies(companies: list[tuple[str, str]], fetcher=None, limit: int 
             if getattr(fetcher, "last_error", ""):
                 entry["error"] = fetcher.last_error
             if failures == max_failures and i + 1 < len(todo):
-                log.error("ODL: %d registry pages in a row could not be downloaded; skipping the other %d "
+                log.error("%s: %d registry pages in a row could not be downloaded; skipping the other %d "
                           "companies this run. Check the route: python -m mse_graph.cli egress-check",
-                          failures, len(todo) - i - 1)
+                          tag, failures, len(todo) - i - 1)
         else:
             failures = 0
             if page is not None:
-                ds = registry_dataset(page, ticker, url)
+                ds = to_dataset(page, ticker, url)
                 out.extend(ds)
                 entry.update(shareholders=len(ds.shareholdings), officers=len(ds.positions),
                              beneficial_owners=len(ds.beneficial_owners))
-        log.info("ODL [%d/%d] %s %s: %s", i + 1, len(todo), ticker, reg, entry["status"])
+                if hasattr(src, "holdings"):
+                    entry["holdings"] = src.holdings(page)
+        log.info("%s [%d/%d] %s %s: %s", tag, i + 1, len(todo), ticker, reg, entry["status"])
     # Once more for the pages that failed (a reset connection, a proxy hiccup), at the end
     # so the route has had time to recover; the crawl delay still applies.
     # Not after an outage (companies skipped): then the route is down and tomorrow is soon enough.
     again = [e for e in report if e["status"] == "fetch failed"] if retry_failed else []
     if again and not any(e["status"] == "skipped" for e in report):
-        log.info("ODL: retrying %d companies that failed", len(again))
+        log.info("%s: retrying %d companies that failed", tag, len(again))
         failures = 0
         for i, entry in enumerate(again):
             if failures >= max_failures:
                 break
-            status, page, url = fetch_entity(entry["reg_no"], fetcher)
+            status, page, url = src.fetch_entity(entry["reg_no"], fetcher)
             if progress:
                 progress()
             entry["status"], entry["retried"] = status, True
@@ -680,11 +703,13 @@ def enrich_companies(companies: list[tuple[str, str]], fetcher=None, limit: int 
             else:
                 failures = 0
                 if page is not None:
-                    ds = registry_dataset(page, entry["ticker"], url)
+                    ds = to_dataset(page, entry["ticker"], url)
                     out.extend(ds)
                     entry.update(shareholders=len(ds.shareholdings), officers=len(ds.positions),
                                  beneficial_owners=len(ds.beneficial_owners))
-            log.info("ODL retry [%d/%d] %s %s: %s", i + 1, len(again), entry["ticker"], entry["reg_no"], status)
+                    if hasattr(src, "holdings"):
+                        entry["holdings"] = src.holdings(page)
+            log.info("%s retry [%d/%d] %s %s: %s", tag, i + 1, len(again), entry["ticker"], entry["reg_no"], status)
     return out, report
 
 

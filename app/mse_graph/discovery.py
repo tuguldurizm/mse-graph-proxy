@@ -204,7 +204,8 @@ def weekly_selection(everything: list[tuple[str, str]], discovered: set[str],
 
 def discover(g, fetcher=None, budget: int = DEFAULT_BUDGET, max_depth: int = DEFAULT_MAX_DEPTH,
              seeds_path: str | Path | None = None, retry_days: int = DEFAULT_RETRY_DAYS,
-             max_failures: int = opendatalab.MAX_CONSECUTIVE_FAILURES, progress=None) -> tuple[dict, Dataset]:
+             max_failures: int = opendatalab.MAX_CONSECUTIVE_FAILURES, progress=None,
+             source=None) -> tuple[dict, Dataset]:
     """Read up to `budget` registry pages from the frontier and load them into `g`.
 
     Returns (report, everything loaded). The report lists what was `added` (new
@@ -213,8 +214,15 @@ def discover(g, fetcher=None, budget: int = DEFAULT_BUDGET, max_depth: int = DEF
     `new_companies`, `new_people` and `frontier_left` (leads still waiting).
     After `max_failures` failed downloads in a row it stops (`stopped`).
     `progress()`, if given, is called after each page (e.g. RegistryLease.keep).
+    `source` is the module that reads the registry: opendatalab (the default) or burtgel (the
+    state register; `fetcher` is then a burtgel.Client, and each batch is followed by
+    burtgel.after_load: Open Data Lab's edges handed over, the companies' holdings kept as leads).
+    The run stops when the graph reaches GRAPH_NODE_LIMIT nodes (holder_search.room_to_grow).
     """
-    fetcher = fetcher or opendatalab._fetcher()
+    from .holder_search import room_to_grow
+
+    src = source or opendatalab
+    fetcher = fetcher or (src.Client() if src is not opendatalab else opendatalab._fetcher())
     seeds = read_seeds(seeds_path)
     before = g.stats()
     lookup = g.company_lookup()            # alias key / "reg:<no>" -> ticker
@@ -230,10 +238,14 @@ def discover(g, fetcher=None, budget: int = DEFAULT_BUDGET, max_depth: int = DEF
         todo = todo[: min(budget - report["fetched"], LOAD_EVERY)]
         if not todo:
             break
-        batch, notes, marks = Dataset(), [], []
+        grow, nodes = room_to_grow(g)
+        if not grow:
+            report["stopped"] = f"the graph has {nodes} nodes (GRAPH_NODE_LIMIT): discovery waits for room"
+            break
+        batch, notes, marks, read = Dataset(), [], [], []
         for lead in todo:
             tried.add(lead.reg)
-            status, page, url = opendatalab.fetch_entity(lead.reg, fetcher)
+            status, page, url = src.fetch_entity(lead.reg, fetcher)
             report["fetched"] += 1
             if progress:
                 progress()
@@ -262,7 +274,7 @@ def discover(g, fetcher=None, budget: int = DEFAULT_BUDGET, max_depth: int = DEF
                 notes.append({"reg": lead.reg, "status": "name clash", "name": name, "ticker": clash})
                 log.info("DISCOVERY [%d/%d] %s %s: name clash with %s", n, budget, lead.reg, name, clash)
                 continue
-            ds = opendatalab.registry_dataset(page, ticker, url)
+            ds = src.registry_dataset(page, ticker, url)
             new = ticker.startswith("~") and ticker not in regs
             if new:
                 # the name it was found under links its rows on other pages, unless another company has it
@@ -284,6 +296,10 @@ def discover(g, fetcher=None, budget: int = DEFAULT_BUDGET, max_depth: int = DEF
                                  "beneficial_owners": len(ds.beneficial_owners)})
             marks.append({"ticker": ticker, "via": lead.via, "depth": lead.depth, "kind": kind})
             notes.append({"reg": lead.reg, "status": "ok"})
+            if hasattr(src, "holdings"):
+                read.append({"status": "ok", "ticker": ticker, "reg_no": lead.reg, "name": name,
+                             "holdings": src.holdings(page), "shareholders": len(ds.shareholdings),
+                             "officers": len(ds.positions), "beneficial_owners": len(ds.beneficial_owners)})
             log.info("DISCOVERY [%d/%d] %s %s: %s as %s (%d owners, %d officers, %d in its owner chain)",
                      n, budget, lead.reg, name, kind, ticker, len(ds.shareholdings), len(ds.positions),
                      len(ds.beneficial_owners))
@@ -292,6 +308,10 @@ def discover(g, fetcher=None, budget: int = DEFAULT_BUDGET, max_depth: int = DEF
             g.load(batch)
             g.mark_discovered(marks)
             everything.extend(batch)
+            if hasattr(src, "after_load"):
+                after = src.after_load(g, read)
+                for k, v in after.items():
+                    report[k] = report.get(k, 0) + v
         g.note_registry_checks(notes)
     after = g.stats()
     report["new_companies"] = len(report["added"])
@@ -306,6 +326,8 @@ def summary(report: dict, names: int = 20) -> dict:
     out = {k: report[k] for k in ("fetched", "new_companies", "new_people", "frontier_left",
                                   "listed_without_register_no") if k in report}
     out.update({k: len(report[k]) for k in ("attached", "not_found", "clashes", "failed") if report.get(k)})
+    # the state register (burtgel.after_load): Open Data Lab edges handed over or closed, holdings found
+    out.update({k: report[k] for k in ("handed_over", "closed", "holdings", "holdings_new") if report.get(k)})
     if report.get("added"):
         out["added_names"] = [f"{a['name']} ({a['reg']})" for a in report["added"][:names]]
     if report.get("attached"):

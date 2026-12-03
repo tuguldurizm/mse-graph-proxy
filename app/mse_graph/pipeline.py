@@ -99,24 +99,80 @@ def validation_step(g) -> None:
         log.error(traceback.format_exc())
 
 
+def state_registry_step(g, companies, limit) -> bool:
+    """The registry from the state register's own open data (burtgel.py): today's companies' records
+    loaded, Open Data Lab's edges handed over, their holdings kept as leads, then discovery through
+    the register. Takes the register's own lease. Returns whether the register was read; never raises."""
+    from . import burtgel, opendatalab
+
+    lease = opendatalab.RegistryLease(g, "hosted pipeline", name=opendatalab.BURTGEL_LEASE)
+    try:
+        if not lease.acquire():
+            set_status("running", "state register skipped: another run is reading it",
+                       holder=lease.holder.get("owner"), until=lease.holder.get("until"))
+            return True      # read by the other run: Open Data Lab is not wanted in its place
+        try:
+            client = burtgel.Client()
+            set_status("running", "importing the state register (opendata.burtgel.gov.mn)", companies=len(companies))
+            ds, report = opendatalab.enrich_companies(companies, fetcher=client, limit=limit, progress=lease.keep,
+                                                      source=burtgel)
+            found = sum(1 for e in report if e["status"] == "ok")
+            failed = sum(1 for e in report if e["status"] in ("fetch failed", "skipped"))
+            if failed and not found:
+                set_status("running", "state register unreachable", failed=failed, error=client.last_error)
+                return False
+            ds.observed_at = ds.observed_at or date.today().isoformat()
+            csv_io.write_dir(ds, "data/burtgel")
+            csv_io.archive(ds, part="burtgel")
+            loaded = g.load(ds)
+            after = burtgel.after_load(g, report)
+            set_status("running", "loaded the state register", companies=len(report), found=found, failed=failed,
+                       stats=loaded, handover=after, requests=client.requests)
+            track(g, loaded, ds, "burtgel")
+            g.note_registry_checks([{"reg": e["reg_no"], "status": e["status"], "ticker": e["ticker"]}
+                                    for e in report])
+            discovery_step(g, client, limit, lease.keep, source=burtgel)
+            return True
+        finally:
+            lease.release()
+    except Exception as exc:
+        set_status("running", "state register import failed", error=str(exc))
+        log.error(traceback.format_exc())
+        return False
+
+
 def registry_step(g, part, limit, keep_lease=None) -> None:
-    """Today's shard of the Open Data Lab registry (plus data/manual/'s companies), then
-    discovery. The caller holds the registry lease; `keep_lease()` renews it. Never raises."""
-    from . import discovery, opendatalab, scraper
+    """Today's shard of the registry (plus data/manual/'s companies), then discovery. The
+    registry is read from the state register's own open data when it answers (burtgel.choose,
+    REGISTRY_SOURCE); Open Data Lab then gives only what the register lacks (officials,
+    licences, tenders), else everything as before. The caller holds the Open Data Lab
+    lease; `keep_lease()` renews it. Never raises."""
+    from . import burtgel, discovery, opendatalab, scraper
 
     try:
         from .config import settings
 
+        everything = g.companies_with_reg()
+        selected = with_registry_tickers(
+            discovery.weekly_selection(everything, g.discovered_tickers(), part), everything)
+        source, why = burtgel.choose()
+        log.info("PIPELINE registry source: %s (%s)", source, why)
+        lists_only = source == "burtgel" and state_registry_step(g, selected, limit)
+        if source == "burtgel" and not lists_only:
+            set_status("running", "state register not read: Open Data Lab gives everything this run")
+        if os.getenv("ODL_LISTS", "1") == "0" and lists_only:
+            set_status("running", "Open Data Lab's officials, licences and tenders skipped (ODL_LISTS=0)")
+            return
         fetcher = scraper.Fetcher()
         # naming the route also validates ODL_PROXY_URL (a bad value fails this step only)
         route = fetcher.router.describe(settings.odl_base_url)
-        set_status("running", "importing Open Data Lab registry", egress=route)
-        everything = g.companies_with_reg()
+        set_status("running", "importing Open Data Lab registry" + (" (officials, licences, tenders)" if lists_only
+                                                                     else ""), egress=route)
         # today's shard (discovered companies: a seventh even in a full run), plus the
         # companies of data/manual/ (re-checked every run)
-        companies = with_registry_tickers(
-            discovery.weekly_selection(everything, g.discovered_tickers(), part), everything)
-        ods, report = opendatalab.enrich_companies(companies, fetcher=fetcher, limit=limit, progress=keep_lease)
+        companies = selected
+        ods, report = opendatalab.enrich_companies(companies, fetcher=fetcher, limit=limit, progress=keep_lease,
+                                                   lists_only=lists_only)
         found = sum(1 for e in report if e["status"] == "ok")
         failed = sum(1 for e in report if e["status"] in ("fetch failed", "skipped"))
         if failed and not found:
@@ -134,13 +190,14 @@ def registry_step(g, part, limit, keep_lease=None) -> None:
             # numbers the registry doesn't know rest for a while (DISCOVERY_RETRY_DAYS)
             g.note_registry_checks([{"reg": e["reg_no"], "status": e["status"],
                                      "ticker": e["ticker"]} for e in report])
-            discovery_step(g, fetcher, limit, keep_lease)
+            if not lists_only:           # discovery went through the state register already
+                discovery_step(g, fetcher, limit, keep_lease)
     except Exception as exc:
         set_status("running", "Open Data Lab import failed", error=str(exc))
         log.error(traceback.format_exc())
 
 
-def discovery_step(g, fetcher, limit: int | None = None, keep_lease=None) -> None:
+def discovery_step(g, fetcher, limit: int | None = None, keep_lease=None, source=None) -> None:
     """Grow the graph: read the registry pages of companies it doesn't have yet
     (discovery.py), up to DISCOVERY_BUDGET pages. Never raises."""
     from . import discovery
@@ -152,11 +209,12 @@ def discovery_step(g, fetcher, limit: int | None = None, keep_lease=None) -> Non
         set_status("running", "registry discovery off (DISCOVERY_BUDGET=0)")
         return
     try:
-        set_status("running", "discovering companies in the Open Data Lab registry", budget=budget,
-                   max_depth=opts["max_depth"])
+        set_status("running", "discovering companies in the " + ("state register" if source else
+                                                                 "Open Data Lab registry"),
+                   budget=budget, max_depth=opts["max_depth"])
         report, ds = discovery.discover(g, fetcher=fetcher, budget=budget, max_depth=opts["max_depth"],
                                         seeds_path=opts["seeds_path"], retry_days=opts["retry_days"],
-                                        progress=keep_lease)
+                                        progress=keep_lease, source=source)
         discovery.save(ds)
         set_status("running", "registry discovery done", **discovery.summary(report))
     except Exception as exc:

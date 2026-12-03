@@ -26,6 +26,7 @@ import statistics
 from datetime import date, timedelta
 
 from . import holdings as hold
+from .provenance import REGISTRY_RE
 from .normalize import _LEGAL_FORM_RE, clean
 
 # a stake at or above this is a "disclosed large holding" (MSE lists holders of 5% and more)
@@ -36,7 +37,8 @@ SUM_TOLERANCE = 0.5
 STALE_AS_OF_DAYS = 548
 
 _TYPE = "[l IN labels({0}) WHERE l IN ['Company', 'Person', 'Organization']][0]"
-_REGISTRY = "any(s IN coalesce({r}.sources, [{r}.source]) WHERE coalesce(s, '') CONTAINS 'opendatalab.mn')"
+_REGISTRY = ("any(s IN coalesce({r}.sources, [{r}.source]) WHERE coalesce(s, '') =~ '"
+             + REGISTRY_RE + "')")
 
 _COMPANIES = f"""
 MATCH (c:Company) WHERE coalesce(c.listed, true)
