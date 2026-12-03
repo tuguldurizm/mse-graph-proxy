@@ -294,7 +294,7 @@ def main(argv=None):
     p.add_argument("--dry-run", action="store_true", help="only list who would be searched; fetch nothing")
     p.add_argument("--json", action="store_true")
     p.add_argument("--source", choices=["auto", "burtgel", "opendatalab"],
-                   help="burtgel: look up people with a state-register id (/person, 1 s a request); opendatalab: "
+                   help="burtgel: look up people with a state-register id (/person, 1.5 s a request); opendatalab: "
                         "the name search (11 s); auto: the state register when it answers (default REGISTRY_SOURCE)")
     p = sub.add_parser("egress-check",
                        help="show how requests leave this server; fetch one Open Data Lab registry page "

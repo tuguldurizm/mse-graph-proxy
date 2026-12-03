@@ -25,7 +25,7 @@ register has one voice in the graph. Open Data Lab is still read for what only i
 officials' declarations, licences and tenders (officials.py; `opendatalab.registry_dataset(...,
 lists_only=True)`).
 
-Requests: one at a time, BURTGEL_DELAY (1 s) apart. A 429 waits a minute (Retry-After) and
+Requests: one at a time, BURTGEL_DELAY (1.5 s) apart: the anonymous tier allows about 60 a minute. A 429 waits a minute (Retry-After) and
 tries again; a 402 means the anonymous tier refused and an API key is needed (BURTGEL_API_KEY,
 sent as X-Api-Key, granted only by the portal's admin). Credit: Улсын бүртгэлийн ерөнхий газар,
 opendata.burtgel.gov.mn, CC BY 4.0.
@@ -97,7 +97,7 @@ class Client:
                  max_429: int = 3, session=None, sleep=time.sleep, clock=time.monotonic):
         import httpx
 
-        self.delay = float(os.getenv("BURTGEL_DELAY", "1.0")) if delay is None else delay
+        self.delay = float(os.getenv("BURTGEL_DELAY", "1.5")) if delay is None else delay
         self.timeout, self.max_429 = timeout, max_429
         # httpx honours HTTPS_PROXY (a cloud session's agent proxy) and verifies TLS
         self.session = session or httpx.Client(follow_redirects=True)
