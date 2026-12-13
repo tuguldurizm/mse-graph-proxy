@@ -42,6 +42,20 @@ APP_PASSWORD = os.getenv("APP_PASSWORD", "")
 OPEN_PATHS = {"/healthz"}
 
 
+# Browser hardening on every response. The pages run inline scripts and styles, hence
+# 'unsafe-inline'; everything else (scripts, data, images) comes from this origin only, and no
+# other site may frame the app (clickjacking). tests/test_api_auth.py checks these.
+SECURITY_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; "
+        "form-action 'self'; frame-ancestors 'none'"),
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "strict-origin-when-cross-origin",
+}
+
+
 @app.middleware("http")
 async def basic_auth(request: Request, call_next):
     if APP_PASSWORD and request.url.path not in OPEN_PATHS:
@@ -58,6 +72,15 @@ async def basic_auth(request: Request, call_next):
             return Response("Login required", status_code=401,
                             headers={"WWW-Authenticate": 'Basic realm="MSE graph"'})
     return await call_next(request)
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    # registered after basic_auth, so it runs outside it and its 401 gets the headers too
+    response = await call_next(request)
+    for k, v in SECURITY_HEADERS.items():
+        response.headers.setdefault(k, v)
+    return response
 
 
 @app.get("/healthz", include_in_schema=False)

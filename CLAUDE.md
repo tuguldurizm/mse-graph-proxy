@@ -14,7 +14,10 @@ Render builds **both** live services from this repository's `main`:
 | `mse-graph` (`srv-dc0isa97lnhs738q9tvg`), https://mse-graph.onrender.com | Docker `./app/deploy/Dockerfile`, context `./app` | `mse_graph/`, `deploy/`, `data/`, `requirements.txt` → `app/` |
 | `mse-graph-proxy` (`srv-dc0iiemc6qcc73efqmu0`), https://mse-graph-proxy.onrender.com | `pip install -r requirements.txt`, `uvicorn app:app` | `proxy/app.py` → `app.py`, `proxy/requirements.txt` → `requirements.txt` |
 
-Only `README.md`, `render.yaml`, `tests/test_app.py`, `pytest.ini` and this file are its own.
+Only `README.md`, `render.yaml`, `tests/test_app.py`, `pytest.ini`, `.github/workflows/tests.yml` and this file are its own.
+
+`main` is protected (2026-12-13): changes go in only through a pull request whose "proxy tests" check
+(`.github/workflows/tests.yml`) passed; no direct pushes, force pushes or deletion, admins included.
 
 ## Deploying
 

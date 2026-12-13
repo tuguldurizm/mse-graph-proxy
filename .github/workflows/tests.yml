@@ -1,0 +1,25 @@
+# The fetch proxy's tests (tests/test_app.py) on every pull request into main. Branch protection
+# on main requires this check ("proxy tests"), so a deploy can't go in with a broken app.py.
+# The app under app/ is tested in tuguldurizm/sentry before it is synced here.
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  proxy:
+    name: proxy tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements.txt pytest
+      - run: pytest -q
