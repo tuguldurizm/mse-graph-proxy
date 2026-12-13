@@ -6,7 +6,8 @@ networks that can't. It is NOT an open proxy:
 * every request needs the shared secret in the `X-Proxy-Token` header;
 * only hosts in ALLOWED_HOSTS (and their subdomains) can be fetched,
   re-checked on every redirect hop;
-* GET only, http/https only, response size capped.
+* GET only, http/https on the default port only, no user:password@ in the URL,
+  response size capped.
 
 A redirect from or to a host in PASS_REDIRECT_HOSTS (default opendatalab.mn, which asks
 for 10 s between requests) is not followed here: the 3xx goes back to the caller with an
@@ -89,8 +90,20 @@ def _matches(url: str, hosts: list[str]) -> bool:
     return bool(host) and any(host == h or host.endswith("." + h) for h in hosts)
 
 
+DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
 def host_allowed(url: str) -> bool:
-    if urlsplit(url).scheme not in ("http", "https"):
+    """http(s) to an allowed host on its default port, with no user name or password in the URL
+    (the Cloudflare gateway, proxy/cloudflare/worker.js, refuses the same)."""
+    p = urlsplit(url)
+    if p.scheme not in DEFAULT_PORTS or p.username is not None or p.password is not None:
+        return False
+    try:
+        port = p.port
+    except ValueError:
+        return False
+    if port is not None and port != DEFAULT_PORTS[p.scheme]:
         return False
     return _matches(url, ALLOWED_HOSTS)
 

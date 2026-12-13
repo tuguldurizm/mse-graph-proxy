@@ -46,6 +46,16 @@ def test_blocks_other_hosts_and_schemes(client):
         assert client.get("/fetch", params={"url": url}, headers=h).status_code == 403, url
 
 
+def test_blocks_other_ports_and_credentials_in_the_url(client):
+    """Only the default port of an allowed host, and no user:password@ (as in sentry's tests)."""
+    h = {"X-Proxy-Token": "secret"}
+    for url in ("http://mse.mn:6379/", "https://mse.mn:8443/", "https://mse.mn:99999/",
+                "https://user:pw@mse.mn/", "https://evil.com\\@mse.mn/", "https://evil.com%2f@mse.mn/"):
+        assert client.get("/fetch", params={"url": url}, headers=h).status_code == 403, url
+    for url in ("https://mse.mn:443/mn/companies", "http://mse.mn:80/mn/companies"):
+        assert client.get("/fetch", params={"url": url}, headers=h).status_code == 200, url
+
+
 def test_redirects_are_rechecked(client):
     h = {"X-Proxy-Token": "secret"}
     assert client.get("/fetch", params={"url": "https://mse.mn/redirect-out"}, headers=h).status_code == 403
