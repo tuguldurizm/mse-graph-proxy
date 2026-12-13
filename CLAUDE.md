@@ -16,8 +16,9 @@ Render builds **both** live services from this repository's `main`:
 
 Only `README.md`, `render.yaml`, `tests/test_app.py`, `pytest.ini`, `.github/workflows/tests.yml` and this file are its own.
 
-`main` is protected (2026-12-13): changes go in only through a pull request whose "proxy tests" check
-(`.github/workflows/tests.yml`) passed; no direct pushes, force pushes or deletion, admins included.
+`main` is **not protected yet** (2026-12-13): the session's GitHub proxy refuses the branch-protection API,
+so the owner sets it in Settings → Branches (see sentry's `docs/CHANGELOG.md`, open items). Until then, still
+change `main` only through a PR whose "proxy tests" check (`.github/workflows/tests.yml`) passed.
 
 ## Deploying
 
